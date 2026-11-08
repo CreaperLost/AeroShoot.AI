@@ -14,7 +14,7 @@ use crate::session::{
     RuntimeErrorRecord, SessionDiagnostics, SessionEpoch, SessionEvent, SessionState,
     SessionStateMachine,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -199,6 +199,10 @@ pub struct StartRecordingOptions {
     /// Log pointer motion and clicks beside the screen track. On by default.
     #[serde(default = "default_true")]
     pub capture_mouse: bool,
+    /// Log shortcuts and typing activity (never typed text) beside the screen
+    /// track. On by default.
+    #[serde(default = "default_true")]
+    pub capture_keyboard: bool,
     /// Countdown in milliseconds before recording begins (at most 10 s).
     /// Every source starts at once and warms up during it.
     #[serde(default)]
@@ -834,6 +838,7 @@ pub fn start_recording_impl(
             mic_gain_db: options.mic_gain_db,
             video_bitrate_bps,
             capture_mouse: options.capture_mouse,
+            capture_keyboard: options.capture_keyboard,
             hide_cursor,
             start_delay_ms: u32::try_from(
                 recording_due
@@ -1110,44 +1115,60 @@ pub fn pause_recording_impl(state: &AppState) -> Result<SessionStateResult, Stri
             }
         }
     }
-    if finalize_err.is_none() {
-        if session.native_pause_unacked {
-            // Native containers already finalized; retry only the journal ack.
-        } else if let Some(native) = session.native_session.as_ref() {
-            match native.pause_and_finalize() {
-                Ok(()) => session.native_pause_unacked = true,
-                Err((code, message)) => {
-                    session.native_pause_unacked = false;
-                    let code = if code == 0 {
-                        LIFECYCLE_NATIVE_PAUSE
-                    } else {
-                        code
-                    };
-                    finalize_err = Some(("native".into(), code, message));
-                }
-            }
-        }
-    }
-
+    let native_already_finalized = session.native_pause_unacked;
     if let Some((track_id, code, message)) = finalize_err {
+        drop(session_guard);
         record_lifecycle_error(state, &track_id, code, &message, now_us);
         return Err(format!(
             "Pause finalization failed for {track_id}: {message}"
         ));
     }
 
-    session
+    // Finalizing native containers can take seconds on slow storage. Hold
+    // only a read lock meanwhile so status polling (and the UI waiting on it)
+    // keeps running; the command lock still keeps every other lifecycle
+    // command, and so every writer of `active_session`, out.
+    let session_guard = RwLockWriteGuard::downgrade(session_guard);
+    let native_result = match session_guard.as_ref().and_then(|s| s.native_session.as_ref()) {
+        Some(native) if !native_already_finalized => Some(native.pause_and_finalize()),
+        // Already finalized: retry only the journal ack.
+        _ => None,
+    };
+    drop(session_guard);
+
+    let mut session_guard = state.active_session.write();
+    let session = session_guard
+        .as_mut()
+        .ok_or_else(|| "No active recording session to pause".to_string())?;
+    match native_result {
+        Some(Ok(())) => session.native_pause_unacked = true,
+        Some(Err((code, message))) => {
+            session.native_pause_unacked = false;
+            drop(session_guard);
+            let code = if code == 0 {
+                LIFECYCLE_NATIVE_PAUSE
+            } else {
+                code
+            };
+            record_lifecycle_error(state, "native", code, &message, now_us);
+            return Err(format!("Pause finalization failed for native: {message}"));
+        }
+        None => {}
+    }
+
+    if let Err(e) = session
         .project_bundle
         .journal()
         .append(JournalRecord::PauseStarted {
             seq: 0,
             t_us: now_us,
         })
-        .map_err(|e| {
-            let msg = format!("Failed to append PauseStarted to journal: {e}");
-            record_lifecycle_error(state, "session", LIFECYCLE_JOURNAL, &msg, now_us);
-            msg
-        })?;
+    {
+        drop(session_guard);
+        let msg = format!("Failed to append PauseStarted to journal: {e}");
+        record_lifecycle_error(state, "session", LIFECYCLE_JOURNAL, &msg, now_us);
+        return Err(msg);
+    }
 
     session.native_pause_unacked = false;
     session.current_pause_start_us = Some(now_us);
@@ -1799,6 +1820,12 @@ mod tests {
                 .unwrap();
         assert_eq!(without.video_bitrate_bps, None);
         assert!(without.capture_mouse, "mouse tracking defaults to on");
+        assert!(without.capture_keyboard, "keyboard tracking defaults to on");
+        let off: StartRecordingOptions = serde_json::from_str(
+            r#"{"sourceId":"display:1","fps":30,"resolution":"1080p","captureKeyboard":false}"#,
+        )
+        .unwrap();
+        assert!(!off.capture_keyboard);
     }
 
     #[test]
@@ -1817,6 +1844,7 @@ mod tests {
             mic_gain_db: Some(-6.0),
             video_bitrate_bps: None,
             capture_mouse: true,
+            capture_keyboard: true,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -1830,6 +1858,7 @@ mod tests {
             mic_gain_db: None,
             video_bitrate_bps: None,
             capture_mouse: true,
+            capture_keyboard: true,
             start_delay_ms: 0,
             camera: Default::default(),
             ..opt.clone()
@@ -1870,6 +1899,7 @@ mod tests {
             mic_gain_db: None,
             video_bitrate_bps: None,
             capture_mouse: true,
+            capture_keyboard: true,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -1998,6 +2028,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2029,6 +2060,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2051,6 +2083,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2077,6 +2110,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2101,6 +2135,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2139,6 +2174,7 @@ mod tests {
                 mic_gain_db: Some(3.0),
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2192,6 +2228,7 @@ mod tests {
                 mic_gain_db: None,
                 video_bitrate_bps: None,
                 capture_mouse: true,
+                capture_keyboard: true,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },

@@ -20,6 +20,8 @@ pub enum MediaValidationError {
     NotKeyframeStart,
     #[error("Invalid WAV header: expected RIFF/WAVE markers")]
     InvalidWavHeader,
+    #[error("Invalid WAV format: {0}")]
+    InvalidWavFormat(String),
     #[error("Zero-filled dummy file detected")]
     ZeroFilledDummy,
     #[error("Invalid mdhd box (size {0}, version {1}): {2}")]
@@ -716,17 +718,16 @@ impl MediaValidator {
             return Err(MediaValidationError::ZeroFilledDummy);
         }
 
-        // Find fmt and data chunks
-        file.seek(SeekFrom::Start(12))
-            .map_err(|e| MediaValidationError::Io(e.to_string()))?;
+        // Find fmt and data chunks. Every chunk must fit inside the file, so a
+        // header that declares audio the file does not contain is rejected.
+        let mut fmt: Option<(u16, u32, u16, u16)> = None;
+        let mut data_size: Option<u64> = None;
         let mut curr_offset = 12u64;
 
-        let mut sample_rate = 48000u32;
-        let mut channels = 2u16;
-        let mut bits_per_sample = 16u16;
-        let mut data_size = 0u64;
-
-        while curr_offset + 8 <= len {
+        for _ in 0..1_024 {
+            if curr_offset + 8 > len {
+                break;
+            }
             let mut chunk_head = [0u8; 8];
             file.seek(SeekFrom::Start(curr_offset))
                 .map_err(|e| MediaValidationError::Io(e.to_string()))?;
@@ -737,27 +738,65 @@ impl MediaValidator {
             let chunk_len =
                 u32::from_le_bytes([chunk_head[4], chunk_head[5], chunk_head[6], chunk_head[7]])
                     as u64;
+            if curr_offset + 8 + chunk_len > len {
+                return Err(MediaValidationError::InvalidWavFormat(format!(
+                    "chunk {:?} declares {} bytes past the end of the file",
+                    String::from_utf8_lossy(chunk_id),
+                    curr_offset + 8 + chunk_len - len
+                )));
+            }
 
-            if chunk_id == b"fmt " && chunk_len >= 16 {
+            if chunk_id == b"fmt " {
+                if chunk_len < 16 {
+                    return Err(MediaValidationError::InvalidWavFormat(
+                        "fmt chunk is too small".into(),
+                    ));
+                }
                 let mut fmt_buf = [0u8; 16];
                 file.read_exact(&mut fmt_buf)
                     .map_err(|e| MediaValidationError::Io(e.to_string()))?;
-                channels = u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]);
-                sample_rate = u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]);
-                bits_per_sample = u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]);
-            } else if chunk_id == b"data" {
-                data_size = chunk_len;
+                fmt = Some((
+                    u16::from_le_bytes([fmt_buf[2], fmt_buf[3]]),
+                    u32::from_le_bytes([fmt_buf[4], fmt_buf[5], fmt_buf[6], fmt_buf[7]]),
+                    u16::from_le_bytes([fmt_buf[12], fmt_buf[13]]),
+                    u16::from_le_bytes([fmt_buf[14], fmt_buf[15]]),
+                ));
+            } else if chunk_id == b"data" && data_size.is_none() {
+                data_size = Some(chunk_len);
             }
 
-            curr_offset += 8 + chunk_len;
+            // RIFF chunks are word-aligned: odd sizes carry one pad byte.
+            curr_offset += 8 + chunk_len + (chunk_len & 1);
         }
 
-        if data_size == 0 || sample_rate == 0 || channels == 0 || bits_per_sample == 0 {
-            return Err(MediaValidationError::InvalidWavHeader);
+        let (channels, sample_rate, block_align, bits_per_sample) = fmt.ok_or_else(|| {
+            MediaValidationError::InvalidWavFormat("missing fmt chunk".into())
+        })?;
+        let data_size = data_size.ok_or_else(|| {
+            MediaValidationError::InvalidWavFormat("missing data chunk".into())
+        })?;
+        if channels == 0
+            || sample_rate == 0
+            || bits_per_sample == 0
+            || bits_per_sample % 8 != 0
+            || bits_per_sample > 64
+        {
+            return Err(MediaValidationError::InvalidWavFormat(format!(
+                "unsupported format: {channels} channels, {sample_rate} Hz, {bits_per_sample} bits"
+            )));
         }
-
-        let bytes_per_sample = (channels as u64 * bits_per_sample as u64) / 8;
-        let total_samples = data_size / bytes_per_sample;
+        let bytes_per_frame = u64::from(channels) * u64::from(bits_per_sample / 8);
+        if u64::from(block_align) != bytes_per_frame {
+            return Err(MediaValidationError::InvalidWavFormat(
+                "block align does not match the sample format".into(),
+            ));
+        }
+        let total_samples = data_size / bytes_per_frame;
+        if total_samples == 0 {
+            return Err(MediaValidationError::InvalidWavFormat(
+                "data chunk has no complete sample frames".into(),
+            ));
+        }
         let duration_us = (total_samples as u128 * 1_000_000 / sample_rate as u128) as u64;
 
         Ok(MediaValidationInfo {
@@ -943,6 +982,66 @@ mod tests {
         assert_eq!(info.container_format, "wav");
         assert_eq!(info.duration_us, 1_000_000);
         assert_eq!(info.media_timescale, 48_000);
+    }
+
+    /// Canonical 44-byte PCM header with the given format fields.
+    fn wav_header(channels: u16, bits: u16, block_align: u16, data_bytes: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000 * u32::from(block_align)).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn test_rejects_header_only_wav_declaring_payload() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("000001.wav");
+        std::fs::write(&path, wav_header(1, 16, 2, 96_000)).unwrap();
+        assert!(matches!(
+            MediaValidator::validate(&path, TrackType::MicAudio),
+            Err(MediaValidationError::InvalidWavFormat(_))
+        ));
+    }
+
+    #[test]
+    fn test_rejects_sub_byte_wav_without_panicking() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("000001.wav");
+        let mut bytes = wav_header(1, 1, 1, 4);
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            MediaValidator::validate(&path, TrackType::MicAudio),
+            Err(MediaValidationError::InvalidWavFormat(_))
+        ));
+    }
+
+    #[test]
+    fn test_accepts_wav_with_odd_sized_ancillary_chunk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("000001.wav");
+        let samples = 48_000u32;
+        let mut bytes = wav_header(1, 16, 2, samples * 2);
+        // Move the data chunk after an odd-sized LIST chunk plus its pad byte.
+        let data_header = bytes.split_off(36);
+        bytes.extend_from_slice(b"LIST");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&[b'a', b'b', b'c', 0]);
+        bytes.extend_from_slice(&data_header);
+        bytes.extend((0..samples).flat_map(|i| ((i % 100) as i16).to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        let info = MediaValidator::validate(&path, TrackType::MicAudio).unwrap();
+        assert_eq!(info.duration_us, 1_000_000);
     }
 
     #[test]

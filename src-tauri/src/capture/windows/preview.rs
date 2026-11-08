@@ -10,7 +10,7 @@ use super::ComApartment;
 use ::windows::Win32::Media::MediaFoundation::{
     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -23,6 +23,8 @@ struct PreviewCapture {
     threads: Vec<JoinHandle<()>>,
     system_peak: Option<Arc<AtomicU64>>,
     mic_peak: Option<Arc<AtomicU64>>,
+    /// Linear mic meter gain (`f32` bits), read by the meter on every pass.
+    mic_gain: Arc<AtomicU32>,
 }
 
 static PREVIEW: Mutex<Option<PreviewCapture>> = Mutex::new(None);
@@ -43,6 +45,9 @@ pub fn start(
         threads: Vec::new(),
         system_peak: None,
         mic_peak: None,
+        mic_gain: Arc::new(AtomicU32::new(
+            audio::linear_gain(mic_gain_db as f32).to_bits(),
+        )),
     };
     let started = (|| {
         if capture_screen {
@@ -67,7 +72,12 @@ pub fn start(
                 endpoint_id: mic_id.to_string(),
                 gain_db: mic_gain_db as f32,
             };
-            if let Ok(thread) = audio::spawn_meter(source, preview.stop.clone(), peak.clone()) {
+            if let Ok(thread) = audio::spawn_meter(
+                source,
+                preview.stop.clone(),
+                peak.clone(),
+                preview.mic_gain.clone(),
+            ) {
                 preview.threads.push(thread);
                 preview.mic_peak = Some(peak);
             }
@@ -78,6 +88,7 @@ pub fn start(
                 AudioSource::SystemLoopback,
                 preview.stop.clone(),
                 peak.clone(),
+                Arc::new(AtomicU32::new(1.0f32.to_bits())),
             ) {
                 preview.threads.push(thread);
                 preview.system_peak = Some(peak);
@@ -102,6 +113,20 @@ pub fn stop() {
     if let Some(preview) = preview {
         shutdown(preview);
         frames::clear();
+    }
+}
+
+/// Update the running mic meter's gain in place.
+pub fn set_mic_gain(mic_gain_db: f64) {
+    if let Some(preview) = PREVIEW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        preview.mic_gain.store(
+            audio::linear_gain(mic_gain_db as f32).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 }
 

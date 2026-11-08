@@ -8,6 +8,7 @@ mod cursor;
 mod encoder;
 pub(super) mod frames;
 pub(super) mod gpu;
+mod keyboard;
 mod mouse;
 mod screen;
 pub(super) mod screen_capture;
@@ -22,6 +23,7 @@ use crate::project::manifest::TrackType;
 use audio::AudioSource;
 use clock::RecordingClock;
 use encoder::VideoFormat;
+use keyboard::{KeyboardConfig, KeyboardTracker};
 use mouse::{MouseConfig, MouseSource, MouseTracker};
 use screen::ScreenOptions;
 use screen_capture::ScreenTarget;
@@ -29,10 +31,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use track::{TrackCommand, TrackContext, TrackStats, CAPTURE_ERROR};
 
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Stop waits for all tracks to publish their last segment. A track
+/// blocked in a device read (a stalled camera or virtual camera) is abandoned
+/// after this rather than hanging Stop: its thread exits on its own once the
+/// read returns, and the closed session target refuses anything it publishes.
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct TrackHandle {
     id: &'static str,
@@ -41,19 +48,12 @@ struct TrackHandle {
     thread: Option<JoinHandle<()>>,
 }
 
-impl TrackHandle {
-    fn join(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 pub struct WinCaptureSession {
     clock: RecordingClock,
     paused: Arc<AtomicBool>,
     tracks: Vec<TrackHandle>,
     mouse: Option<MouseTracker>,
+    keyboard: Option<KeyboardTracker>,
     /// Keeps AeroShoot out of a display recording, as on macOS.
     _exclusion: Option<ExclusionGuard>,
 }
@@ -95,8 +95,23 @@ impl WinCaptureSession {
         for track in &self.tracks {
             let _ = track.commands.send(TrackCommand::Stop);
         }
+        let deadline = Instant::now() + STOP_TIMEOUT;
         for track in &mut self.tracks {
-            track.join();
+            let Some(thread) = track.thread.take() else {
+                continue;
+            };
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                // Dropping the handle detaches the stalled thread.
+                track.stats.fail(format!(
+                    "The {} recorder stopped responding; its last segment may be missing",
+                    track.id
+                ));
+            }
         }
     }
 
@@ -120,6 +135,7 @@ impl NativeCaptureSession for WinCaptureSession {
             paused: Arc::new(AtomicBool::new(false)),
             tracks: Vec::new(),
             mouse: None,
+            keyboard: None,
             _exclusion: None,
         };
         let started = (|| {
@@ -148,6 +164,18 @@ impl NativeCaptureSession for WinCaptureSession {
                     show_cursor |= !hooked;
                     session.mouse = Some(tracker);
                 }
+            }
+            if config.capture_screen && config.capture_keyboard {
+                let keyboard_config = KeyboardConfig {
+                    source: MouseSource::from_source_id(config.source_id),
+                    geometry: session.mouse.as_ref().map(MouseTracker::geometry),
+                };
+                session.keyboard = Some(KeyboardTracker::start(
+                    config.project_path,
+                    keyboard_config,
+                    clock,
+                    session.paused.clone(),
+                )?);
             }
             if config.capture_screen {
                 let target = ScreenTarget::from_source_id(config.source_id)?;
@@ -282,7 +310,12 @@ impl NativeCaptureSession for WinCaptureSession {
 
     fn stop_with_result(mut self) -> Result<(), (i32, String)> {
         self.stop_tracks();
-        let telemetry = self.mouse.take().map_or(Ok(()), MouseTracker::stop);
+        let keys = self.keyboard.take().map_or(Ok(()), KeyboardTracker::stop);
+        let telemetry = self
+            .mouse
+            .take()
+            .map_or(Ok(()), MouseTracker::stop)
+            .and(keys);
         match self.first_error() {
             Some(message) => Err((CAPTURE_ERROR, message)),
             // Same code as the macOS bridge for a telemetry persistence failure.

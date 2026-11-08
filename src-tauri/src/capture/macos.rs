@@ -125,6 +125,9 @@ extern "C" {
     fn aeroshoot_macos_register_mouse_sink(
         sink: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
     );
+    fn aeroshoot_macos_register_keys_sink(
+        sink: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
+    );
     fn aeroshoot_macos_copy_sources_json() -> *mut c_char;
     fn aeroshoot_macos_copy_devices_json() -> *mut c_char;
     fn aeroshoot_check_permissions(out_bundle: *mut AeroShootPermissionBundle);
@@ -264,6 +267,11 @@ mod stub_swift_ffi {
     }
     #[no_mangle]
     pub extern "C" fn aeroshoot_macos_register_mouse_sink(
+        _sink: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
+    ) {
+    }
+    #[no_mangle]
+    pub extern "C" fn aeroshoot_macos_register_keys_sink(
         _sink: Option<unsafe extern "C" fn(*const c_char) -> c_int>,
     ) {
     }
@@ -463,6 +471,29 @@ unsafe extern "C" fn mouse_sink(json: *const c_char) -> c_int {
     })
 }
 
+static KEYS: Mutex<Option<crate::telemetry::keys::KeyTelemetry>> = Mutex::new(None);
+
+/// Receives `NativeKeyInput` lines from the Swift key tap's worker.
+unsafe extern "C" fn keys_sink(json: *const c_char) -> c_int {
+    std::panic::catch_unwind(|| {
+        if json.is_null() {
+            return -701;
+        }
+        let Ok(json) = CStr::from_ptr(json).to_str() else {
+            return -701;
+        };
+        let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+        match keys.as_mut().map(|keys| keys.apply_native(json)) {
+            Some(Ok(())) => 0,
+            _ => -701,
+        }
+    })
+    .unwrap_or_else(|panic| {
+        log_ffi_panic("keyboard telemetry sink", panic.as_ref());
+        -701
+    })
+}
+
 /// Cheap test-friendly counter: the last error_code we saw on the
 /// runtime-error callback path. Used by `test_ffi_runtime_error_callback`
 /// below to assert the FFI was actually invoked.
@@ -476,8 +507,10 @@ pub(crate) use segments::{
 pub(crate) fn clear_callback_targets() {
     segments::clear_callback_targets();
     *MOUSE_LOGGER.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *KEYS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     unsafe {
         aeroshoot_macos_register_mouse_sink(None);
+        aeroshoot_macos_register_keys_sink(None);
     }
 }
 
@@ -512,7 +545,7 @@ unsafe extern "C" fn c_segment_callback(
             Path::new(path.as_ref()),
         ) {
             Ok(()) => 0,
-            Err(()) => -600,
+            Err(_) => -600,
         }
     })
     .unwrap_or_else(|panic| {
@@ -595,6 +628,24 @@ impl MacCaptureSession {
             *MOUSE_LOGGER.lock().unwrap_or_else(PoisonError::into_inner) = None;
             unsafe {
                 aeroshoot_macos_register_mouse_sink(None);
+            }
+        }
+        // No keys.jsonl at all when keyboard recording is off. Carets reuse
+        // the mouse stream's geometry, so they need mouse telemetry.
+        if config.capture_screen && config.capture_keyboard {
+            *KEYS.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(crate::telemetry::keys::KeyTelemetry::create(
+                    config.project_path,
+                    crate::telemetry::keys::Platform::Macos,
+                    config.capture_mouse,
+                )?);
+            unsafe {
+                aeroshoot_macos_register_keys_sink(Some(keys_sink));
+            }
+        } else {
+            *KEYS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            unsafe {
+                aeroshoot_macos_register_keys_sink(None);
             }
         }
         let json = serde_json::to_string(&config).map_err(|error| error.to_string())?;
@@ -831,6 +882,7 @@ mod tests {
             mic_gain_db: Some(6.0),
             video_bitrate_bps: None,
             capture_mouse: true,
+            capture_keyboard: true,
             hide_cursor: false,
             start_delay_ms: 3_000,
             camera_width: None,
@@ -842,12 +894,17 @@ mod tests {
         // camelCase field that the Swift side decodes.
         assert!(json.contains("\"micGainDb\":6.0"), "json was: {json}");
         assert!(json.contains("\"startDelayMs\":3000"), "json was: {json}");
+        assert!(
+            json.contains("\"captureKeyboard\":true"),
+            "json was: {json}"
+        );
         // The Swift decoder treats `None` as "field omitted", so when the
         // Rust caller doesn't pass a gain we should omit it entirely.
         let cfg_none = NativeRecordingConfig {
             mic_gain_db: None,
             video_bitrate_bps: None,
             capture_mouse: true,
+            capture_keyboard: true,
             hide_cursor: false,
             ..cfg
         };

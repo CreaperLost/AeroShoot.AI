@@ -49,6 +49,11 @@ interface SettingsStore {
   micGainDb: number;
   /** Log pointer motion and clicks during screen recordings. On by default. */
   captureMouse: boolean;
+  /**
+   * Log keyboard shortcuts and typing activity (never typed text) during
+   * screen recordings. On by default.
+   */
+  captureKeyboard: boolean;
   /** Seconds of countdown before recording begins: 0 (off), 3 or 5. */
   countdownSeconds: number;
 
@@ -67,6 +72,7 @@ interface SettingsStore {
   setCameraBitrateMbps: (mbps: number) => void;
   setMicGainDb: (gainDb: number) => void;
   setCaptureMouse: (enabled: boolean) => void;
+  setCaptureKeyboard: (enabled: boolean) => void;
   setCountdownSeconds: (seconds: number) => void;
   updateCameraBubble: (settings: Partial<CameraBubbleSettings>) => void;
   updateCanvas: (settings: Partial<CanvasSettings>) => void;
@@ -82,18 +88,20 @@ const initialQuality = loadRecordingQuality();
 const initialCameraQuality = loadCameraQuality();
 
 const CAPTURE_MOUSE_KEY = "aeroshoot.captureMouse";
+const CAPTURE_KEYBOARD_KEY = "aeroshoot.captureKeyboard";
 
-function loadCaptureMouse(): boolean {
+/** A remembered on/off choice that defaults to on. */
+function loadEnabled(key: string): boolean {
   try {
-    return localStorage.getItem(CAPTURE_MOUSE_KEY) !== "false";
+    return localStorage.getItem(key) !== "false";
   } catch {
     return true;
   }
 }
 
-function saveCaptureMouse(enabled: boolean) {
+function saveEnabled(key: string, enabled: boolean) {
   try {
-    localStorage.setItem(CAPTURE_MOUSE_KEY, String(enabled));
+    localStorage.setItem(key, String(enabled));
   } catch {
     // Storage can be unavailable; the choice still applies for this session.
   }
@@ -148,7 +156,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   createdProjectPath: null,
   layoutOwnedByProject: false,
   micGainDb: 0,
-  captureMouse: loadCaptureMouse(),
+  captureMouse: loadEnabled(CAPTURE_MOUSE_KEY),
+  captureKeyboard: loadEnabled(CAPTURE_KEYBOARD_KEY),
   countdownSeconds: loadCountdownSeconds(),
 
   setProjectName: (projectName) => set({ projectName }),
@@ -213,7 +222,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
   setCaptureMouse: (captureMouse) => {
     set({ captureMouse });
-    saveCaptureMouse(captureMouse);
+    saveEnabled(CAPTURE_MOUSE_KEY, captureMouse);
+  },
+  setCaptureKeyboard: (captureKeyboard) => {
+    set({ captureKeyboard });
+    saveEnabled(CAPTURE_KEYBOARD_KEY, captureKeyboard);
   },
   setCountdownSeconds: (countdownSeconds) => {
     set({ countdownSeconds });

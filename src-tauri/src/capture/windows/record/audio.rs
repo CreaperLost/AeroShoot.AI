@@ -478,13 +478,21 @@ mod tests {
     }
 }
 
+/// Linear multiplier for a mic gain in dB, within the slider's +/-24 dB range.
+pub fn linear_gain(gain_db: f32) -> f32 {
+    10f32.powf(gain_db.clamp(-24.0, 24.0) / 20.0)
+}
+
 /// Level meter for the live preview: opens the device on its own thread and
 /// keeps `peak_db` (an `f64` stored as bits, NaN until the first packet)
-/// current until `stop` is set. Returns once the device is capturing.
+/// current until `stop` is set. `gain` is the linear meter gain as `f32`
+/// bits, re-read on every pass so the slider can change it live. Returns
+/// once the device is capturing.
 pub fn spawn_meter(
     source: AudioSource,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     peak_db: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<JoinHandle<()>, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
@@ -505,14 +513,9 @@ pub fn spawn_meter(
                 }
             };
             let _ = ready_tx.send(Ok(()));
-            let gain = match &source {
-                AudioSource::Microphone { gain_db, .. } => {
-                    10f32.powf(gain_db.clamp(-24.0, 24.0) / 20.0)
-                }
-                AudioSource::SystemLoopback => 1.0,
-            };
             let mut quiet_since = Instant::now();
             while !stop.load(Ordering::SeqCst) {
+                let gain = f32::from_bits(gain.load(Ordering::Relaxed));
                 let packets = stream.read_packets(source.channels()).unwrap_or_default();
                 let peak = packets
                     .iter()

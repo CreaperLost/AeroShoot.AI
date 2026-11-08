@@ -222,6 +222,7 @@ mod tests {
             mic_gain_db: None,
             video_bitrate_bps: None,
             capture_mouse: false,
+            capture_keyboard: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };

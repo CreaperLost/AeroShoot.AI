@@ -267,6 +267,9 @@ pub struct NativeRecordingConfig<'a> {
     pub video_bitrate_bps: Option<u32>,
     /// Start the pointer hook and telemetry log (screen recordings only).
     pub capture_mouse: bool,
+    /// Record shortcuts and typing activity (never typed text) to
+    /// `telemetry/keys.jsonl` (screen recordings only).
+    pub capture_keyboard: bool,
     /// Hide the OS cursor from screen capture; the editor redraws it from telemetry.
     pub hide_cursor: bool,
     /// Countdown before recording begins; every source warms up during it.

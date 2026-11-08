@@ -233,6 +233,19 @@ impl CameraRecorder {
                 None => {}
             }
             if let Err(error) = self.read_frame() {
+                // A read that fails because Stop arrived meanwhile (or the
+                // device went away just as the user stopped) is not a failure.
+                match next_command(commands) {
+                    Some(TrackCommand::Stop) => {
+                        let _ = self.video.close(None);
+                        self.shutdown();
+                        return;
+                    }
+                    Some(TrackCommand::Finalize(reply)) => {
+                        let _ = reply.send(Err(error.clone()));
+                    }
+                    None => {}
+                }
                 return self.fail_and_wait(error, commands);
             }
         }

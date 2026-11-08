@@ -33,6 +33,7 @@ fn options(mic_id: Option<String>, capture_system_audio: bool) -> StartRecording
         mic_gain_db: None,
         video_bitrate_bps: None,
         capture_mouse: false,
+        capture_keyboard: false,
         start_delay_ms: 0,
         camera: Default::default(),
     }
@@ -352,4 +353,142 @@ fn records_pointer_telemetry_with_cursor_replaced() {
     let start = report.find("\"mouseTelemetry\"").unwrap_or(0);
     println!("{}", &report[start..report.len().min(start + 900)]);
     assert!(report.contains("\"passed\": true"), "{report}");
+}
+
+/// Opens a throwaway text box, takes the foreground, and injects keys into
+/// it, stopping if it ever loses the foreground so no key lands elsewhere.
+/// Switches that window to the Greek layout for the AltGr check, then back.
+fn type_into_test_window() -> std::process::Child {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Namespace W -Name U -MemberDefinition @'
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, System.IntPtr pid);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll")] public static extern System.IntPtr LoadKeyboardLayout(string id, uint flags);
+[DllImport("user32.dll")] public static extern System.IntPtr GetKeyboardLayout(uint thread);
+[DllImport("user32.dll")] public static extern System.IntPtr ActivateKeyboardLayout(System.IntPtr hkl, uint flags);
+[DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
+'@
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'AeroShoot keyboard telemetry test'
+$form.StartPosition = 'CenterScreen'; $form.TopMost = $true; $form.Width = 640; $form.Height = 200
+$box = New-Object System.Windows.Forms.TextBox
+$box.Multiline = $true; $box.Dock = 'Fill'; $box.Font = New-Object System.Drawing.Font('Segoe UI', 16)
+$form.Controls.Add($box)
+$form.Show(); [System.Windows.Forms.Application]::DoEvents()
+$original = [W.U]::GetKeyboardLayout(0)
+$foreground = [W.U]::GetForegroundWindow()
+$thread = [W.U]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
+$me = [W.U]::GetCurrentThreadId()
+[W.U]::AttachThreadInput($me, $thread, $true) | Out-Null
+[W.U]::SetForegroundWindow($form.Handle) | Out-Null
+[W.U]::AttachThreadInput($me, $thread, $false) | Out-Null
+$box.Focus() | Out-Null
+function Pump($ms) { $end = [DateTime]::Now.AddMilliseconds($ms); while ([DateTime]::Now -lt $end) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 5 } }
+function Finish($code) { [W.U]::ActivateKeyboardLayout($original, 0) | Out-Null; $form.Close(); exit $code }
+function Key($vk, $up, $extended) {
+  if ([W.U]::GetForegroundWindow() -ne $form.Handle) { Write-Output 'LOST_FOCUS'; Finish 2 }
+  $flags = 0; if ($up) { $flags += 2 }; if ($extended) { $flags += 1 }
+  [W.U]::keybd_event([byte]$vk, [byte]([W.U]::MapVirtualKey($vk, 0)), $flags, [UIntPtr]::Zero)
+  Pump 15
+}
+function Tap($vk) { Key $vk $false $false; Key $vk $true $false; Pump 40 }
+Pump 1000
+[W.U]::LoadKeyboardLayout('00000409', 1) | Out-Null; Pump 200
+foreach ($vk in 0x48,0x45,0x4C,0x4C,0x4F,0x20,0x57,0x4F,0x52,0x4C,0x44) { Tap $vk }
+Pump 800
+Key 0xA2 $false $false; Key 0xA0 $false $false; Tap 0x50; Key 0xA0 $true $false; Key 0xA2 $true $false
+Pump 300
+Key 0xA0 $false $false; Tap 0x31; Key 0xA0 $true $false
+Pump 800
+Tap 0x7C
+Pump 300
+for ($i = 0; $i -lt 6; $i++) { Key 0x58 $false $false; Pump 30 }; Key 0x58 $true $false
+Pump 800
+[W.U]::LoadKeyboardLayout('00000408', 1) | Out-Null; Pump 300
+Key 0xA5 $false $true; Tap 0x45; Key 0xA5 $true $true
+Pump 300
+Key 0xA2 $false $false; Tap 0x43; Key 0xA2 $true $false
+Pump 800
+Write-Output 'DONE'
+Finish 0
+"#;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("powershell")
+}
+
+#[test]
+#[ignore = "needs a display; opens a small window and types into it for a few seconds"]
+fn records_keyboard_telemetry_without_typed_text() {
+    let dir = tempdir().unwrap();
+    let state = native_state(dir.path());
+    let mut opts = options(None, false);
+    opts.capture_screen = true;
+    opts.capture_mouse = true;
+    opts.capture_keyboard = true;
+    opts.source_id = list_capture_sources_impl()
+        .into_iter()
+        .find(|source| source.id.starts_with("display:"))
+        .expect("a display")
+        .id;
+
+    let started = start_recording_impl(&state, opts).unwrap();
+    let typer = type_into_test_window().wait_with_output().unwrap();
+    let typer_output = String::from_utf8_lossy(&typer.stdout);
+    stop_recording_impl(&state).unwrap();
+    assert!(typer.status.success(), "typing helper: {typer_output}");
+
+    let project = Path::new(started.project_path.as_deref().unwrap());
+    let text = std::fs::read_to_string(project.join("telemetry/keys.jsonl")).unwrap();
+    println!("{text}");
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record["version"], 1);
+        assert_eq!(record["seq"], index as u64);
+    }
+    assert_eq!(records[0]["kind"], "capture");
+    assert_eq!(records[0]["platform"], "windows");
+    assert_eq!(records[0]["caret"], true);
+
+    let shortcuts: Vec<_> = records.iter().filter(|r| r["kind"] == "shortcut").collect();
+    let find = |code: &str| shortcuts.iter().find(|r| r["code"] == code).copied();
+    let ctrl_shift_p = find("KeyP").expect("Ctrl+Shift+P");
+    assert_eq!(
+        ctrl_shift_p["modifiers"],
+        serde_json::json!(["ctrl", "shift"])
+    );
+    assert_eq!(ctrl_shift_p["label"], "P");
+    assert_eq!(
+        find("F13").expect("F13")["modifiers"],
+        serde_json::json!([])
+    );
+    // Greek layout: the label is what the key shows there.
+    assert_eq!(find("KeyC").expect("Ctrl+C")["label"], "Ψ");
+    // AltGr+E under the Greek layout is typing, not a shortcut.
+    assert!(find("KeyE").is_none(), "AltGr was written as a shortcut");
+    assert!(find("Digit1").is_none(), "Shift+1 is typing");
+    assert_eq!(shortcuts.len(), 3, "{shortcuts:?}");
+
+    let typing: Vec<_> = records.iter().filter(|r| r["kind"] == "typing").collect();
+    let counts: Vec<_> = typing.iter().map(|r| r["keys"].as_u64().unwrap()).collect();
+    // "hello world", Shift+1, a held X (auto-repeat counts once), AltGr+E.
+    assert_eq!(counts, [11, 1, 1, 1]);
+    for run in &typing {
+        assert!(run.get("label").is_none() && run.get("code").is_none());
+        assert_eq!(run["t_us"], run["end_us"]);
+    }
+    assert!(
+        records.iter().all(|r| r["kind"] != "gap"),
+        "no gaps expected"
+    );
 }

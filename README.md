@@ -1,6 +1,8 @@
 # AeroShoot.AI
 
-A desktop screen recorder for macOS (13+, Apple Silicon) and Windows 11. It records the screen, a camera, a microphone, and computer audio as separate tracks, plus mouse movement, into a project the editor can open.
+A desktop screen recorder for macOS (13+, Apple Silicon) and Windows 11. It records the screen, a camera, a microphone, and computer audio as separate tracks, plus mouse movement and keyboard activity, into a project the editor can open.
+
+Keyboard activity is stored as shortcuts and typing stretches with a key count, never the typed text; the format is specified in [`docs/keyboard-telemetry.md`](docs/keyboard-telemetry.md), shared with the editor.
 
 The companion video editor lives in its own repository: [`CreaperLost/Automated-Editor`](https://github.com/CreaperLost/Automated-Editor).
 

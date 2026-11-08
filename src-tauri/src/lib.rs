@@ -75,22 +75,42 @@ async fn capture_preview_configure(
     .map_err(|e| e.to_string())?
 }
 
+/// Live meter gain for the running preview. Deliberately skips the command
+/// lock: it touches no device, so it never waits behind a reconfiguration.
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-fn capture_preview_audio_levels() -> capture::preview::PreviewAudioLevels {
-    capture::preview::audio_levels()
+fn capture_preview_set_mic_gain(mic_gain_db: f64) {
+    capture::preview::set_mic_gain(mic_gain_db);
+}
+
+/// Run blocking work on the blocking thread pool. Synchronous Tauri commands
+/// run on the main (UI) thread, so device enumeration or a wait on a session
+/// lock there would freeze the window.
+#[cfg(feature = "tauri-app")]
+async fn off_main_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-fn list_capture_sources() -> Vec<capture::CaptureSource> {
-    commands::list_capture_sources_impl()
+async fn capture_preview_audio_levels() -> Result<capture::preview::PreviewAudioLevels, String> {
+    off_main_thread(capture::preview::audio_levels).await
 }
 
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-fn list_devices() -> commands::DevicesResult {
-    commands::list_devices_impl()
+async fn list_capture_sources() -> Result<Vec<capture::CaptureSource>, String> {
+    off_main_thread(commands::list_capture_sources_impl).await
+}
+
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn list_devices() -> Result<commands::DevicesResult, String> {
+    off_main_thread(commands::list_devices_impl).await
 }
 
 #[cfg(feature = "tauri-app")]
@@ -148,8 +168,8 @@ async fn stop_recording(app: tauri::AppHandle) -> Result<commands::StopRecording
 
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-fn get_session_status(state: State<'_, AppState>) -> commands::SessionStatusResult {
-    commands::get_session_status_impl(&state)
+async fn get_session_status(app: tauri::AppHandle) -> Result<commands::SessionStatusResult, String> {
+    off_main_thread(move || commands::get_session_status_impl(&app.state::<AppState>())).await
 }
 
 #[cfg(feature = "tauri-app")]
@@ -219,13 +239,16 @@ fn set_window_title(window: tauri::Window, title: String) -> Result<(), String> 
 
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-fn compute_source_geometry(
+async fn compute_source_geometry(
     source_id: String,
     dest_width: Option<u32>,
     dest_height: Option<u32>,
     fit_mode: Option<capture::FitMode>,
 ) -> Result<commands::SourceGeometryResult, String> {
-    commands::compute_source_geometry_impl(source_id, dest_width, dest_height, fit_mode)
+    off_main_thread(move || {
+        commands::compute_source_geometry_impl(source_id, dest_width, dest_height, fit_mode)
+    })
+    .await?
 }
 
 #[cfg(feature = "tauri-app")]
@@ -360,6 +383,7 @@ pub fn run() {
             list_devices,
             compute_source_geometry,
             capture_preview_configure,
+            capture_preview_set_mic_gain,
             capture_preview_audio_levels,
             start_recording,
             pause_recording,

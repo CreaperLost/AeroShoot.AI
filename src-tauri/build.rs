@@ -22,11 +22,13 @@ fn build_macos_capture_bridge() {
     let source = PathBuf::from("native/macos/AeroShootCapture.swift");
     let live_source = PathBuf::from("native/macos/AeroShootLivePreview.swift");
     let mouse_source = PathBuf::from("native/macos/MouseHookMac.swift");
+    let keys_source = PathBuf::from("native/macos/KeyHookMac.swift");
     let preview_source = PathBuf::from("native/macos/AeroShootPreview.swift");
 
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed={}", live_source.display());
     println!("cargo:rerun-if-changed={}", mouse_source.display());
+    println!("cargo:rerun-if-changed={}", keys_source.display());
     println!("cargo:rerun-if-changed={}", preview_source.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by Cargo"));
@@ -46,7 +48,7 @@ fn build_macos_capture_bridge() {
             "5",
             "-parse-as-library",
             "-O",
-            // Whole-module optimization: inline and specialize across the four
+            // Whole-module optimization: inline and specialize across the five
             // Swift files, which are always built together as one module.
             "-wmo",
             "-emit-library",
@@ -57,6 +59,7 @@ fn build_macos_capture_bridge() {
         .arg(&source)
         .arg(&live_source)
         .arg(&mouse_source)
+        .arg(&keys_source)
         .arg(&preview_source)
         .arg("-o")
         .arg(&library)
@@ -85,6 +88,9 @@ fn build_macos_capture_bridge() {
         "ScreenCaptureKit",
         "VideoToolbox",
         "AudioToolbox",
+        // Keyboard layouts (UCKeyTranslate) and secure input for key telemetry.
+        "Carbon",
+        "ApplicationServices",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -211,6 +211,14 @@ final class MouseHookMac {
     self.offsetUs = offsetUs
   }
 
+  /// The geometry pointer positions are normalized against, for the key
+  /// tap's carets (`KeyHookMac`).
+  func currentGeometry() -> (id: String, bounds: CGRect)? {
+    lock.lock(); defer { lock.unlock() }
+    guard let geometry, let geometryID else { return nil }
+    return (geometryID, geometry)
+  }
+
   // CGEvent timestamps are host uptime nanoseconds. Use the same CoreMedia
   // host epoch as the media recorder, not callback arrival or drain time.
   func sessionTime(_ nanoseconds: UInt64) -> UInt64 {

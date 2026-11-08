@@ -459,6 +459,8 @@ private struct NativeConfig: Decodable {
   let micGainDb: Float?
   let videoBitrateBps: Int?
   let captureMouse: Bool?
+  /// Shortcuts and typing activity, never typed text (`telemetry/keys.jsonl`).
+  let captureKeyboard: Bool?
   let hideCursor: Bool?
   /// Countdown before the recording begins. Sources start immediately and
   /// warm up while it runs; nothing captured before it ends is recorded.
@@ -2363,6 +2365,7 @@ private final class ActiveRecorder: NSObject, SCStreamDelegate, SCStreamOutput, 
   private var cameraTracker: PerTrackRecorder?
   private var micTracker: PerTrackRecorder?
   private var mouseHook: MouseHookMac?
+  private var keyHook: KeyHookMac?
   /// Kept so the cursor can be put back into a running stream.
   private var streamConfiguration: SCStreamConfiguration?
   /// True while the cursor is hidden from the video for the editor to redraw.
@@ -2487,6 +2490,14 @@ private final class ActiveRecorder: NSObject, SCStreamDelegate, SCStreamOutput, 
       mouse.onTrackingLost = { [weak self] _ in self?.showCursorInVideo() }
       mouseHook = mouse
       mouse.start()
+    }
+    if config.captureScreen && (config.captureKeyboard ?? true) {
+      // Carets are normalized under the mouse stream's geometry.
+      let mouse = mouseHook
+      let keys = KeyHookMac(sourceID: config.sourceId, epoch: recordingStart,
+        offsetUs: config.sessionOffsetUs, geometry: { [weak mouse] in mouse?.currentGeometry() })
+      keyHook = keys
+      keys.start()
     }
     startRotationTimer()
     LivePreviewRenderer.shared.setRecording(true)
@@ -2992,6 +3003,7 @@ private final class ActiveRecorder: NSObject, SCStreamDelegate, SCStreamOutput, 
     lastScreenCallbackAt = 0
     lastCameraCallbackAt = 0
     mouseHook?.setPaused(value)
+    keyHook?.setPaused(value)
   }
 
   /// Ends the recording window at `cut`. Sources hand over media a little after
@@ -3015,6 +3027,7 @@ private final class ActiveRecorder: NSObject, SCStreamDelegate, SCStreamOutput, 
   func pauseAndFinalize() -> AeroShootEncoderResult {
     let cut = CMClockGetTime(CMClockGetHostTimeClock())
     mouseHook?.setPaused(true)
+    keyHook?.setPaused(true)
     closeWindow(at: cut)
     lastScreenCallbackAt = 0
     lastCameraCallbackAt = 0
@@ -3052,6 +3065,10 @@ private final class ActiveRecorder: NSObject, SCStreamDelegate, SCStreamOutput, 
       firstFailure = encoderResultFailed(code: -700, message: error)
     }
     mouseHook = nil
+    if let error = keyHook?.stop(), firstFailure == nil {
+      firstFailure = encoderResultFailed(code: -701, message: error)
+    }
+    keyHook = nil
     closeWindow(at: cut)
     LivePreviewRenderer.shared.setRecording(false)
     // 1. Stop the SCStream and AVCaptureSession together (10 s timeout).

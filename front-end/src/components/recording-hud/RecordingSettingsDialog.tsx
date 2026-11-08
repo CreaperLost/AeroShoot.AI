@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { Camera, Folder, Monitor, Timer, X } from "lucide-react";
 import { selectCameraQuality, useSettingsStore } from "../../stores/settingsStore";
 import { CountdownControl } from "./CountdownControl";
+import { KeyboardTelemetryControl } from "./KeyboardTelemetryControl";
 import { MouseTelemetryControl } from "./MouseTelemetryControl";
 import { ProjectDestinationBar } from "./ProjectDestinationBar";
 import { CameraVideoSettings, ScreenVideoSettings } from "./RecordingQualityControl";
@@ -92,6 +93,7 @@ export function RecordingSettingsDialog({
           <SettingsSection title="Recording" icon={<Timer className="h-4 w-4" />}>
             <CountdownControl disabled={disabled} />
             <MouseTelemetryControl disabled={disabled} />
+            <KeyboardTelemetryControl disabled={disabled} />
           </SettingsSection>
         </div>
 

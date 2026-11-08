@@ -8,6 +8,7 @@ import {
   Mic,
   Volume2,
   MousePointer,
+  Keyboard,
   Sparkles,
   X,
   ExternalLink,
@@ -26,7 +27,7 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
   result,
   onDismiss,
 }) => {
-  const { selectedSourceId, selectedCameraId, selectedMicId, captureSystemAudio, captureMouse } = useSettingsStore();
+  const { selectedSourceId, selectedCameraId, selectedMicId, captureSystemAudio, captureMouse, captureKeyboard } = useSettingsStore();
 
   const handleShowInFinder = () => {
     if (result.projectPath) {
@@ -135,6 +136,17 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
                   <span className="font-medium">Mouse Telemetry (Moves & Clicks)</span>
                 </div>
                 <span className="font-mono text-studio-400 text-[11px]">telemetry/events.jsonl</span>
+              </div>
+            )}
+
+            {/* Keyboard activity: shortcuts and typing stretches, never typed text */}
+            {captureKeyboard && selectedSourceId && (
+              <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
+                <div className="flex items-center gap-2 text-studio-200">
+                  <Keyboard className="w-4 h-4 text-teal-400" />
+                  <span className="font-medium">Keyboard Activity (no typed text)</span>
+                </div>
+                <span className="font-mono text-studio-400 text-[11px]">telemetry/keys.jsonl</span>
               </div>
             )}
           </div>

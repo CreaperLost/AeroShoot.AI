@@ -104,7 +104,9 @@ impl RecoveryEngine {
         let mut global_max_us: u64 = 0;
         let mut pause_intervals = Vec::new();
 
-        // 1. Process journal records
+        // 1. Process journal records. Segments salvaged by an earlier recovery
+        // pass are indexed too: treating them as orphans would append duplicate
+        // records and recompute (possibly different) placement on every run.
         for record in &journal_records {
             match record {
                 JournalRecord::SegmentCommitted {
@@ -113,23 +115,26 @@ impl RecoveryEngine {
                     end_us,
                     size_bytes,
                     ..
+                }
+                | JournalRecord::UnindexedSegmentRecovered {
+                    track_id,
+                    relative_path,
+                    end_us,
+                    size_bytes,
+                    ..
                 } => {
+                    if indexed_relative_paths.contains(relative_path) {
+                        continue;
+                    }
                     // Security check: ensure path stays within project root
                     ProjectManifest::validate_path_in_root(&canonical_dir, relative_path)
                         .map_err(|e| RecoveryError::InvalidPath(e.to_string()))?;
 
                     indexed_relative_paths.insert(relative_path.clone());
 
-                    let report = track_reports.entry(track_id.clone()).or_insert_with(|| {
-                        TrackRecoveryReport {
-                            track_id: track_id.clone(),
-                            valid_segments: 0,
-                            unindexed_recovered_segments: 0,
-                            missing_segments: 0,
-                            total_recoverable_bytes: 0,
-                            max_timestamp_us: 0,
-                        }
-                    });
+                    let report = track_reports
+                        .entry(track_id.clone())
+                        .or_insert_with(|| empty_track_report(track_id));
 
                     let segment_file = canonical_dir.join(relative_path);
                     if segment_file.exists() && segment_file.is_file() {
@@ -169,295 +174,134 @@ impl RecoveryEngine {
         }
 
         // 2. Scan filesystem for unindexed committed segment files (crash between rename and journal append)
-        // Strictly verify containment: reject symlinks and external escapes before opening
+        // Strictly verify containment: reject symlinks and external escapes before opening.
+        // Candidates are collected first and processed per track in segment
+        // index order: zero-based containers are placed at the track's running
+        // end, so directory enumeration order must not decide playback order.
         let media_dir = canonical_dir.join("media");
         let mut recovered_unindexed_records = Vec::new();
 
-        if media_dir.exists() && media_dir.is_dir() {
-            // Check that media_dir itself is not a symlink
-            let is_media_symlink = fs::symlink_metadata(&media_dir)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
+        for (track_name, candidates) in collect_orphan_candidates(&canonical_dir, &media_dir) {
+            for candidate in candidates {
+                let seg_path = candidate.path;
+                if !candidate.is_temp {
+                    let rel_path = format!("media/{}/{}", track_name, candidate.file_name);
 
-            if !is_media_symlink {
-                if let Ok(entries) = fs::read_dir(&media_dir) {
-                    for track_entry in entries.flatten() {
-                        let track_path = track_entry.path();
+                    // Path security validation
+                    if ProjectManifest::validate_path_in_root(&canonical_dir, &rel_path).is_err()
+                    {
+                        continue;
+                    }
 
-                        // Containment check: reject symlinked track directories
-                        let is_track_symlink = fs::symlink_metadata(&track_path)
-                            .map(|m| m.file_type().is_symlink())
-                            .unwrap_or(false);
-                        if is_track_symlink {
-                            continue;
-                        }
+                    // If not in journal, we discovered an unindexed committed file!
+                    if indexed_relative_paths.contains(&rel_path) {
+                        continue;
+                    }
+                    let track_type = determine_track_type(&track_name, &rel_path);
+                    let Ok(info) = MediaValidator::validate(&seg_path, track_type) else {
+                        continue;
+                    };
+                    let report = track_reports
+                        .entry(track_name.clone())
+                        .or_insert_with(|| empty_track_report(&track_name));
+                    recovered_unindexed_records.push(place_recovered_segment(
+                        report,
+                        &mut global_max_us,
+                        &track_name,
+                        track_type,
+                        rel_path,
+                        &info,
+                    ));
+                    continue;
+                }
 
-                        if let Ok(canonical_track) = track_path.canonicalize() {
-                            if !canonical_track.starts_with(&canonical_dir) {
-                                continue;
-                            }
-                        } else {
-                            continue;
-                        }
+                // `*.mp4.tmp` or `*.wav.tmp` — half-written segment
+                // from a crashed capture session. The MediaValidator is
+                // strong enough to reject demux failures, container
+                // corruption, zero-filled dummies, and non-keyframe
+                // starts, so any file that passes is salvageable.
+                // `committed_name` is e.g. "000003.mp4".
+                let new_rel_path = format!("media/{}/{}", track_name, candidate.committed_name);
 
-                        if track_path.is_dir() {
-                            let track_name = track_entry.file_name().to_string_lossy().to_string();
-                            if let Ok(segment_entries) = fs::read_dir(&track_path) {
-                                for seg in segment_entries.flatten() {
-                                    let seg_path = seg.path();
+                if ProjectManifest::validate_path_in_root(&canonical_dir, &new_rel_path).is_err() {
+                    continue;
+                }
 
-                                    // Containment check: reject symlinked segment files
-                                    let is_seg_symlink = fs::symlink_metadata(&seg_path)
-                                        .map(|m| m.file_type().is_symlink())
-                                        .unwrap_or(false);
-                                    if is_seg_symlink {
-                                        continue;
-                                    }
+                let track_type = determine_track_type(&track_name, &new_rel_path);
+                let info = match MediaValidator::validate(&seg_path, track_type) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        // Not salvageable; delete the temp file to
+                        // prevent it from re-poisoning the next
+                        // recovery attempt. Containers that fail
+                        // validation cannot be remuxed on the fly
+                        // and must not be journaled.
+                        eprintln!("recovery: rejecting temp segment {:?}: {}", seg_path, err);
+                        let _ = fs::remove_file(&seg_path);
+                        continue;
+                    }
+                };
 
-                                    if let Ok(canonical_seg) = seg_path.canonicalize() {
-                                        if !canonical_seg.starts_with(&canonical_dir) {
-                                            continue;
-                                        }
-                                    } else {
-                                        continue;
-                                    }
-
-                                    let ext = seg_path
-                                        .extension()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .to_lowercase();
-                                    // Detect committed segments vs. temp segments. A `*.tmp` file
-                                    // is a half-written segment from a crashed capture session;
-                                    // a `*.mp4` / `*.wav` is a previously committed file. We
-                                    // salvage both, but temp files get renamed to a stable
-                                    // committed name after they pass validation.
-                                    let lower_file_name = seg_path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_default();
-                                    let is_temp = lower_file_name.ends_with(".tmp");
-
-                                    if ext == "mp4" || ext == "wav" {
-                                        let file_name = seg_path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy();
-                                        let rel_path =
-                                            format!("media/{}/{}", track_name, file_name);
-
-                                        // Path security validation
-                                        if ProjectManifest::validate_path_in_root(
-                                            &canonical_dir,
-                                            &rel_path,
-                                        )
-                                        .is_err()
-                                        {
-                                            continue;
-                                        }
-
-                                        // If not in journal, we discovered an unindexed committed file!
-                                        if !indexed_relative_paths.contains(&rel_path) {
-                                            let track_type =
-                                                determine_track_type(&track_name, &rel_path);
-                                            if let Ok(info) =
-                                                MediaValidator::validate(&seg_path, track_type)
-                                            {
-                                                let report = track_reports
-                                                    .entry(track_name.clone())
-                                                    .or_insert_with(|| TrackRecoveryReport {
-                                                        track_id: track_name.clone(),
-                                                        valid_segments: 0,
-                                                        unindexed_recovered_segments: 0,
-                                                        missing_segments: 0,
-                                                        total_recoverable_bytes: 0,
-                                                        max_timestamp_us: 0,
-                                                    });
-
-                                                report.unindexed_recovered_segments += 1;
-                                                report.total_recoverable_bytes += info.size_bytes;
-
-                                                // Recover packet/sample timing instead of inventing 2 seconds
-                                                let seg_start_us = if info.start_us > 0 {
-                                                    info.start_us
-                                                } else {
-                                                    report.max_timestamp_us
-                                                };
-                                                let seg_end_us = seg_start_us + info.duration_us;
-                                                report.max_timestamp_us = seg_end_us;
-                                                if seg_end_us > global_max_us {
-                                                    global_max_us = seg_end_us;
-                                                }
-
-                                                recovered_unindexed_records.push((
-                                                    track_name.clone(),
-                                                    track_type,
-                                                    rel_path,
-                                                    seg_start_us,
-                                                    seg_end_us,
-                                                    info.size_bytes,
-                                                    info.media_timescale,
-                                                    info.media_start_value,
-                                                    info.host_anchor_us,
-                                                ));
-                                            }
-                                        }
-                                    } else if is_temp {
-                                        // `*.mp4.tmp` or `*.wav.tmp` — half-written segment
-                                        // from a crashed capture session. The MediaValidator is
-                                        // strong enough to reject demux failures, container
-                                        // corruption, zero-filled dummies, and non-keyframe
-                                        // starts, so any file that passes is salvageable.
-                                        let base_stem = lower_file_name
-                                            .strip_suffix(".tmp")
-                                            .unwrap_or(&lower_file_name)
-                                            .to_string();
-                                        // base_stem is e.g. "000003.mp4" or "000003.wav";
-                                        // derive the committed file name by stripping the
-                                        // container extension.
-                                        let container_ext = if base_stem.ends_with(".mp4") {
-                                            "mp4"
-                                        } else if base_stem.ends_with(".wav") {
-                                            "wav"
-                                        } else {
-                                            // Unknown container suffix; skip rather than guess.
-                                            continue;
-                                        };
-                                        let seq_str = base_stem
-                                            .strip_suffix(&format!(".{}", container_ext))
-                                            .unwrap_or(&base_stem);
-                                        let new_filename = format!("{}.{}", seq_str, container_ext);
-                                        let new_rel_path =
-                                            format!("media/{}/{}", track_name, new_filename);
-
-                                        if ProjectManifest::validate_path_in_root(
-                                            &canonical_dir,
-                                            &new_rel_path,
-                                        )
-                                        .is_err()
-                                        {
-                                            continue;
-                                        }
-
-                                        let track_type =
-                                            determine_track_type(&track_name, &new_rel_path);
-                                        let validated =
-                                            MediaValidator::validate(&seg_path, track_type);
-                                        let info = match validated {
-                                            Ok(info) => info,
-                                            Err(err) => {
-                                                // Not salvageable; delete the temp file to
-                                                // prevent it from re-poisoning the next
-                                                // recovery attempt. Containers that fail
-                                                // validation cannot be remuxed on the fly
-                                                // and must not be journaled.
-                                                eprintln!(
-                                                    "recovery: rejecting temp segment {:?}: {}",
-                                                    seg_path, err
-                                                );
-                                                let _ = fs::remove_file(&seg_path);
-                                                continue;
-                                            }
-                                        };
-
-                                        // Atomically rename into a committed name.
-                                        let dest_path = canonical_dir.join(&new_rel_path);
-                                        if dest_path.exists() {
-                                            // A committed file with the same name already
-                                            // exists. Don't overwrite; the journal is the
-                                            // source of truth. The temp is dropped.
-                                            eprintln!(
-                                                "recovery: committed file already exists at {:?}, dropping temp {:?}",
-                                                dest_path, seg_path
-                                            );
-                                            let _ = fs::remove_file(&seg_path);
-                                            continue;
-                                        }
-                                        if let Err(e) = fs::rename(&seg_path, &dest_path) {
-                                            eprintln!(
-                                                "recovery: failed to rename temp segment {:?} -> {:?}: {}",
-                                                seg_path, dest_path, e
-                                            );
-                                            continue;
-                                        }
-                                        // fsync the parent directory so the rename survives a crash.
-                                        if let Some(parent) = dest_path.parent() {
-                                            if let Ok(dir) = fs::File::open(parent) {
-                                                let _ = dir.sync_all();
-                                            }
-                                        }
-
-                                        let report = track_reports
-                                            .entry(track_name.clone())
-                                            .or_insert_with(|| TrackRecoveryReport {
-                                                track_id: track_name.clone(),
-                                                valid_segments: 0,
-                                                unindexed_recovered_segments: 0,
-                                                missing_segments: 0,
-                                                total_recoverable_bytes: 0,
-                                                max_timestamp_us: 0,
-                                            });
-                                        report.unindexed_recovered_segments += 1;
-                                        report.total_recoverable_bytes += info.size_bytes;
-
-                                        let seg_start_us = if info.start_us > 0 {
-                                            info.start_us
-                                        } else {
-                                            report.max_timestamp_us
-                                        };
-                                        let seg_end_us = seg_start_us + info.duration_us;
-                                        report.max_timestamp_us = seg_end_us;
-                                        if seg_end_us > global_max_us {
-                                            global_max_us = seg_end_us;
-                                        }
-
-                                        recovered_unindexed_records.push((
-                                            track_name.clone(),
-                                            track_type,
-                                            new_rel_path,
-                                            seg_start_us,
-                                            seg_end_us,
-                                            info.size_bytes,
-                                            info.media_timescale,
-                                            info.media_start_value,
-                                            info.host_anchor_us,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                // Atomically rename into a committed name.
+                let dest_path = canonical_dir.join(&new_rel_path);
+                if dest_path.exists() {
+                    // A committed file with the same name already
+                    // exists. Don't overwrite; the journal is the
+                    // source of truth. The temp is dropped.
+                    eprintln!(
+                        "recovery: committed file already exists at {:?}, dropping temp {:?}",
+                        dest_path, seg_path
+                    );
+                    let _ = fs::remove_file(&seg_path);
+                    continue;
+                }
+                if let Err(e) = fs::rename(&seg_path, &dest_path) {
+                    eprintln!(
+                        "recovery: failed to rename temp segment {:?} -> {:?}: {}",
+                        seg_path, dest_path, e
+                    );
+                    continue;
+                }
+                // fsync the parent directory so the rename survives a crash.
+                if let Some(parent) = dest_path.parent() {
+                    if let Ok(dir) = fs::File::open(parent) {
+                        let _ = dir.sync_all();
                     }
                 }
+
+                let report = track_reports
+                    .entry(track_name.clone())
+                    .or_insert_with(|| empty_track_report(&track_name));
+                recovered_unindexed_records.push(place_recovered_segment(
+                    report,
+                    &mut global_max_us,
+                    &track_name,
+                    track_type,
+                    new_rel_path,
+                    &info,
+                ));
             }
         }
 
-        // Rebuild and persist segment index into journal
+        // Rebuild and persist segment index into journal. Failures propagate:
+        // reporting success for records that never reached disk would claim
+        // media that the next open cannot find. Orphan files stay in place, so
+        // a later recovery can retry, and records appended before a failure are
+        // recognized as indexed on that retry.
         if !recovered_unindexed_records.is_empty() {
-            if let Ok(journal) = ProjectJournal::open_or_create(&canonical_dir) {
-                for (
-                    track_id,
-                    _,
-                    rel_path,
-                    s_us,
-                    e_us,
-                    bytes,
-                    media_timescale,
-                    media_start_value,
-                    host_anchor_us,
-                ) in &recovered_unindexed_records
-                {
-                    let _ = journal.append(JournalRecord::UnindexedSegmentRecovered {
-                        seq: 0,
-                        track_id: track_id.clone(),
-                        relative_path: rel_path.clone(),
-                        start_us: *s_us,
-                        end_us: *e_us,
-                        size_bytes: *bytes,
-                        media_timescale: *media_timescale,
-                        media_start_value: *media_start_value,
-                        host_anchor_us: *host_anchor_us,
-                    });
-                }
+            let journal = ProjectJournal::open_or_create(&canonical_dir)?;
+            for record in &recovered_unindexed_records {
+                journal.append(JournalRecord::UnindexedSegmentRecovered {
+                    seq: 0,
+                    track_id: record.track_id.clone(),
+                    relative_path: record.relative_path.clone(),
+                    start_us: record.start_us,
+                    end_us: record.end_us,
+                    size_bytes: record.size_bytes,
+                    media_timescale: record.media_timescale,
+                    media_start_value: record.media_start_value,
+                    host_anchor_us: record.host_anchor_us,
+                })?;
             }
         }
 
@@ -474,8 +318,13 @@ impl RecoveryEngine {
         recovered_manifest.pause_intervals = pause_intervals.clone();
 
         // Ensure recovered tracks are registered in manifest
-        for (track_id, track_type, rel_path, _, _, _, media_timescale, _, _) in
-            &recovered_unindexed_records
+        for RecoveredSegment {
+            track_id,
+            track_type,
+            relative_path: rel_path,
+            media_timescale,
+            ..
+        } in &recovered_unindexed_records
         {
             if !recovered_manifest.tracks.iter().any(|t| &t.id == track_id) {
                 recovered_manifest.tracks.push(TrackDescriptor {
@@ -540,6 +389,156 @@ impl RecoveryEngine {
             recovered_manifest,
         })
     }
+}
+
+fn empty_track_report(track_id: &str) -> TrackRecoveryReport {
+    TrackRecoveryReport {
+        track_id: track_id.to_string(),
+        valid_segments: 0,
+        unindexed_recovered_segments: 0,
+        missing_segments: 0,
+        total_recoverable_bytes: 0,
+        max_timestamp_us: 0,
+    }
+}
+
+/// A segment recovered from disk, ready to be journaled.
+struct RecoveredSegment {
+    track_id: String,
+    track_type: TrackType,
+    relative_path: String,
+    start_us: u64,
+    end_us: u64,
+    size_bytes: u64,
+    media_timescale: u32,
+    media_start_value: i64,
+    host_anchor_us: i64,
+}
+
+/// Place a recovered segment on its track: at its own media start when the
+/// container carries one, otherwise right after the track's current end.
+fn place_recovered_segment(
+    report: &mut TrackRecoveryReport,
+    global_max_us: &mut u64,
+    track_id: &str,
+    track_type: TrackType,
+    relative_path: String,
+    info: &crate::project::media_validator::MediaValidationInfo,
+) -> RecoveredSegment {
+    report.unindexed_recovered_segments += 1;
+    report.total_recoverable_bytes += info.size_bytes;
+
+    // Recover packet/sample timing instead of inventing 2 seconds
+    let start_us = if info.start_us > 0 {
+        info.start_us
+    } else {
+        report.max_timestamp_us
+    };
+    let end_us = start_us.saturating_add(info.duration_us);
+    report.max_timestamp_us = report.max_timestamp_us.max(end_us);
+    *global_max_us = (*global_max_us).max(end_us);
+
+    RecoveredSegment {
+        track_id: track_id.to_string(),
+        track_type,
+        relative_path,
+        start_us,
+        end_us,
+        size_bytes: info.size_bytes,
+        media_timescale: info.media_timescale,
+        media_start_value: info.media_start_value,
+        host_anchor_us: info.host_anchor_us,
+    }
+}
+
+/// An `.mp4`/`.wav` (committed) or `.mp4.tmp`/`.wav.tmp` (half-written) file
+/// found under `media/<track>/`.
+struct OrphanCandidate {
+    path: PathBuf,
+    file_name: String,
+    /// The committed file name: `file_name` itself, or without `.tmp`.
+    committed_name: String,
+    is_temp: bool,
+    /// Parsed segment number (`000003.mp4` → 3); unparseable names sort last.
+    index: u64,
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn contained_in(path: &Path, root: &Path) -> bool {
+    path.canonicalize()
+        .map(|canonical| canonical.starts_with(root))
+        .unwrap_or(false)
+}
+
+/// Segment files under `media/`, grouped by track (sorted by name) and, within
+/// a track, sorted by segment index with committed files before temp files.
+/// Symlinked or escaping directories and files are skipped.
+fn collect_orphan_candidates(
+    canonical_dir: &Path,
+    media_dir: &Path,
+) -> Vec<(String, Vec<OrphanCandidate>)> {
+    let mut tracks = Vec::new();
+    if !media_dir.is_dir() || is_symlink(media_dir) {
+        return tracks;
+    }
+    let Ok(entries) = fs::read_dir(media_dir) else {
+        return tracks;
+    };
+    for track_entry in entries.flatten() {
+        let track_path = track_entry.path();
+        if is_symlink(&track_path)
+            || !contained_in(&track_path, canonical_dir)
+            || !track_path.is_dir()
+        {
+            continue;
+        }
+        let track_name = track_entry.file_name().to_string_lossy().to_string();
+        let Ok(segment_entries) = fs::read_dir(&track_path) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        for seg in segment_entries.flatten() {
+            let seg_path = seg.path();
+            if is_symlink(&seg_path) || !contained_in(&seg_path, canonical_dir) {
+                continue;
+            }
+            let file_name = seg.file_name().to_string_lossy().to_string();
+            let lower = file_name.to_lowercase();
+            let (is_temp, committed_name) = match lower.strip_suffix(".tmp") {
+                Some(base) if base.ends_with(".mp4") || base.ends_with(".wav") => {
+                    (true, file_name[..base.len()].to_string())
+                }
+                Some(_) => continue,
+                None if lower.ends_with(".mp4") || lower.ends_with(".wav") => {
+                    (false, file_name.clone())
+                }
+                None => continue,
+            };
+            let index = committed_name
+                .split('.')
+                .next()
+                .and_then(|stem| stem.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            candidates.push(OrphanCandidate {
+                path: seg_path,
+                file_name,
+                committed_name,
+                is_temp,
+                index,
+            });
+        }
+        candidates.sort_by(|a, b| {
+            (a.index, a.is_temp, &a.file_name).cmp(&(b.index, b.is_temp, &b.file_name))
+        });
+        tracks.push((track_name, candidates));
+    }
+    tracks.sort_by(|a, b| a.0.cmp(&b.0));
+    tracks
 }
 
 fn determine_track_type(track_id: &str, relative_path: &str) -> TrackType {
@@ -623,6 +622,110 @@ mod tests {
         assert_eq!(
             screen_rep.unindexed_recovered_segments, 1,
             "seg2 discovered"
+        );
+    }
+
+    fn recovered_records(project_dir: &Path) -> Vec<(String, u64, u64)> {
+        ProjectJournal::read_records_from_path(project_dir.join("journal.jsonl"))
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                JournalRecord::UnindexedSegmentRecovered {
+                    relative_path,
+                    start_us,
+                    end_us,
+                    ..
+                } => Some((relative_path, start_us, end_us)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_recovery_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path();
+        let mic_dir = project_dir.join("media").join("mic");
+        fs::create_dir_all(&mic_dir).unwrap();
+        fs::write(
+            mic_dir.join("000001.wav"),
+            crate::fixtures::generate_valid_wav_segment(1_000_000, 48_000, 1),
+        )
+        .unwrap();
+
+        let first = RecoveryEngine::scan_and_recover(project_dir).unwrap();
+        let after_first = recovered_records(project_dir);
+        assert_eq!(after_first.len(), 1);
+
+        let second = RecoveryEngine::scan_and_recover(project_dir).unwrap();
+        assert_eq!(
+            recovered_records(project_dir),
+            after_first,
+            "a second pass must not append or re-time recovered segments"
+        );
+        assert_eq!(second.total_journal_entries, first.total_journal_entries);
+        assert_eq!(second.recoverable_duration_us, 1_000_000);
+        let mic = &second.track_reports["mic"];
+        assert_eq!(mic.valid_segments, 1);
+        assert_eq!(mic.unindexed_recovered_segments, 0);
+    }
+
+    #[test]
+    fn test_recovery_places_orphans_in_segment_order() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path();
+        let mic_dir = project_dir.join("media").join("mic");
+        fs::create_dir_all(&mic_dir).unwrap();
+        // Created in reverse order; each WAV starts at local time zero.
+        fs::write(
+            mic_dir.join("000010.wav"),
+            crate::fixtures::generate_valid_wav_segment(2_000_000, 48_000, 1),
+        )
+        .unwrap();
+        fs::write(
+            mic_dir.join("000002.wav"),
+            crate::fixtures::generate_valid_wav_segment(1_000_000, 48_000, 1),
+        )
+        .unwrap();
+
+        RecoveryEngine::scan_and_recover(project_dir).unwrap();
+        assert_eq!(
+            recovered_records(project_dir),
+            vec![
+                ("media/mic/000002.wav".to_string(), 0, 1_000_000),
+                ("media/mic/000010.wav".to_string(), 1_000_000, 3_000_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_recovery_fails_when_journal_cannot_be_written() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path();
+        let mic_dir = project_dir.join("media").join("mic");
+        fs::create_dir_all(&mic_dir).unwrap();
+        let orphan = mic_dir.join("000001.wav");
+        fs::write(
+            &orphan,
+            crate::fixtures::generate_valid_wav_segment(1_000_000, 48_000, 1),
+        )
+        .unwrap();
+        let journal_path = project_dir.join("journal.jsonl");
+        fs::write(&journal_path, b"").unwrap();
+        let mut permissions = fs::metadata(&journal_path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&journal_path, permissions.clone()).unwrap();
+
+        let result = RecoveryEngine::scan_and_recover(project_dir);
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&journal_path, permissions).unwrap();
+        assert!(result.is_err(), "an unpersisted index must not report success");
+        assert!(orphan.exists(), "the orphan stays for a later retry");
+        assert!(
+            !project_dir.join("manifest.json").exists(),
+            "the manifest is not reconciled before the index is durable"
         );
     }
 

@@ -26,9 +26,9 @@ use ::windows::Win32::UI::HiDpi::{
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, IsWindow, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -111,8 +111,13 @@ pub struct MouseConfig {
     pub cursor_mode: &'static str,
 }
 
+/// The current mouse geometry (`geometry_id` and physical-pixel bounds
+/// x, y, width, height), for streams that normalize positions the same way.
+pub type SharedGeometry = Arc<Mutex<Option<(String, (f64, f64, f64, f64))>>>;
+
 pub struct MouseTracker {
     stop: Arc<AtomicBool>,
+    geometry: SharedGeometry,
     worker: Option<JoinHandle<Result<(), String>>>,
     hook_thread: Option<(u32, JoinHandle<()>)>,
 }
@@ -132,27 +137,35 @@ impl MouseTracker {
         HOOK_DROPPED.store(0, Ordering::Relaxed);
         *HOOK_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
 
-        let hook_thread = install_hook();
+        let hook_thread = install_low_level_hook(WH_MOUSE_LL, hook_proc, "aeroshoot-mouse-hook");
         let hooked = hook_thread.is_ok();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let geometry = SharedGeometry::default();
+        let worker_geometry = geometry.clone();
         let worker = std::thread::Builder::new()
             .name("aeroshoot-mouse".into())
             .spawn(move || {
                 // Monitor and window bounds in physical pixels, like hook points.
                 unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-                let mut worker = Worker::new(logger, config, clock, paused);
+                let mut worker = Worker::new(logger, config, clock, paused, worker_geometry);
                 worker.run(&receiver, &worker_stop, hooked)
             })
             .map_err(|e| format!("Could not start mouse tracking: {e}"))?;
         Ok((
             Self {
                 stop,
+                geometry,
                 worker: Some(worker),
                 hook_thread: hook_thread.ok(),
             },
             hooked,
         ))
+    }
+
+    /// The geometry pointer positions are currently normalized against.
+    pub fn geometry(&self) -> SharedGeometry {
+        self.geometry.clone()
     }
 
     /// Remove the hook, write the final records, and close the files.
@@ -182,14 +195,19 @@ impl Drop for MouseTracker {
     }
 }
 
-/// The hook lives on its own thread with a message loop, as Windows requires.
-fn install_hook() -> Result<(u32, JoinHandle<()>), String> {
+/// A low-level hook lives on its own thread with a message loop, as Windows
+/// requires. Returns that thread and its id, to post `WM_QUIT` to.
+pub(super) fn install_low_level_hook(
+    id: WINDOWS_HOOK_ID,
+    callback: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
+    thread_name: &str,
+) -> Result<(u32, JoinHandle<()>), String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
-        .name("aeroshoot-mouse-hook".into())
+        .name(thread_name.into())
         .spawn(move || unsafe {
             let module = GetModuleHandleW(None).ok().map(|m| m.into());
-            let hook: HHOOK = match SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), module, 0) {
+            let hook: HHOOK = match SetWindowsHookExW(id, Some(callback), module, 0) {
                 Ok(hook) => hook,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error.to_string()));
@@ -208,7 +226,7 @@ fn install_hook() -> Result<(u32, JoinHandle<()>), String> {
             let _ = thread.join();
             Err(error)
         }
-        Err(_) => Err("The mouse hook thread exited".into()),
+        Err(_) => Err("The hook thread exited".into()),
     }
 }
 
@@ -230,6 +248,7 @@ struct Worker {
     geometry: Option<Bounds>,
     geometry_id: Option<String>,
     geometry_revision: u32,
+    shared_geometry: SharedGeometry,
     pending_move: Option<Value>,
     pause_start: Option<u64>,
     last_cursor: Option<isize>,
@@ -244,6 +263,7 @@ impl Worker {
         config: MouseConfig,
         clock: RecordingClock,
         paused: Arc<AtomicBool>,
+        shared_geometry: SharedGeometry,
     ) -> Self {
         Self {
             logger,
@@ -254,6 +274,7 @@ impl Worker {
             geometry: None,
             geometry_id: None,
             geometry_revision: 0,
+            shared_geometry,
             pending_move: None,
             pause_start: None,
             last_cursor: None,
@@ -427,6 +448,10 @@ impl Worker {
         )?;
         self.geometry = bounds;
         self.geometry_id = None;
+        *self
+            .shared_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let Some(bounds) = bounds else {
             return Ok(());
         };
@@ -445,6 +470,13 @@ impl Worker {
             "logical_to_physical_scale_x": 1.0, "logical_to_physical_scale_y": 1.0,
         });
         self.logger.append(&record.to_string())?;
+        *self
+            .shared_geometry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            id.clone(),
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+        ));
         self.geometry_id = Some(id);
         Ok(())
     }

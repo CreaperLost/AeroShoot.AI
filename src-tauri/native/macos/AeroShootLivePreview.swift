@@ -28,7 +28,10 @@ private enum LivePreviewLevels {
   static let lock = NSLock()
   static var systemPeakDb: Double?
   static var micPeakDb: Double?
+  /// Meter-only gain; set live by the gain slider without restarting capture.
+  static var micGainDb = 0.0
   static func clear() { lock.lock(); systemPeakDb = nil; micPeakDb = nil; lock.unlock() }
+  static func setMicGain(_ gainDb: Double) { lock.lock(); micGainDb = min(24, max(-24, gainDb)); lock.unlock() }
   private static func peakDb(_ sample: CMSampleBuffer) -> Double? {
     guard let description = CMSampleBufferGetFormatDescription(sample),
       let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee else { return nil }
@@ -62,10 +65,9 @@ private enum LivePreviewLevels {
     guard let peak = peakDb(sample) else { return }
     lock.lock(); systemPeakDb = peak; lock.unlock()
   }
-  static func updateMic(_ sample: CMSampleBuffer, gainDb: Double) {
+  static func updateMic(_ sample: CMSampleBuffer) {
     guard let raw = peakDb(sample) else { return }
-    let adjusted = min(0, max(-120, raw + min(24, max(-24, gainDb))))
-    lock.lock(); micPeakDb = adjusted; lock.unlock()
+    lock.lock(); micPeakDb = min(0, max(-120, raw + micGainDb)); lock.unlock()
   }
 }
 
@@ -73,9 +75,8 @@ private final class LiveMonitor: NSObject, SCStreamOutput, SCStreamDelegate, AVC
   let queue = DispatchQueue(label: "ai.aeroshoot.live-preview", autoreleaseFrequency: .workItem)
   var stream: SCStream?
   var camera: AVCaptureSession?
-  var micGainDb = 0.0
   func start(source: String, captureScreen: Bool, captureSystemAudio: Bool, cameraID: String?, micID: String?, micGainDb: Double) throws {
-    self.micGainDb = micGainDb
+    LivePreviewLevels.setMicGain(micGainDb)
     if captureScreen || captureSystemAudio {
     let semaphore = DispatchSemaphore(value: 0)
     var content: SCShareableContent?
@@ -181,7 +182,7 @@ private final class LiveMonitor: NSObject, SCStreamOutput, SCStreamDelegate, AVC
   }
   func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
     if output is AVCaptureAudioDataOutput {
-      LivePreviewLevels.updateMic(sample, gainDb: micGainDb)
+      LivePreviewLevels.updateMic(sample)
     } else {
       LivePreviewFrames.offer(sample, camera: true)
     }
@@ -192,6 +193,8 @@ private var liveMonitor: LiveMonitor?
 private let liveContext = CIContext(options: [.cacheIntermediates: false])
 @_cdecl("aeroshoot_live_preview_stop")
 func livePreviewStop() { liveMonitor?.stop(); liveMonitor = nil; LivePreviewFrames.clear(); LivePreviewLevels.clear() }
+@_cdecl("aeroshoot_live_preview_set_mic_gain")
+func livePreviewSetMicGain(_ micGainDb: Double) { LivePreviewLevels.setMicGain(micGainDb) }
 @_cdecl("aeroshoot_live_preview_start")
 func livePreviewStart(_ source: UnsafePointer<CChar>?, _ captureScreen: Bool, _ captureSystemAudio: Bool, _ camera: UnsafePointer<CChar>?, _ mic: UnsafePointer<CChar>?, _ micGainDb: Double) -> UnsafeMutablePointer<CChar>? {
   livePreviewStop()

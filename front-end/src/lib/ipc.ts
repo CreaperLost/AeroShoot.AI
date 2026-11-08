@@ -488,6 +488,8 @@ export const api = {
     videoBitrateBps?: number;
     /** Log pointer motion and clicks; the backend defaults to true. */
     captureMouse?: boolean;
+    /** Log shortcuts and typing activity, never typed text; the backend defaults to true. */
+    captureKeyboard?: boolean;
     /** Countdown before recording begins; every source warms up during it. */
     startDelayMs?: number;
   }) =>
@@ -528,6 +530,8 @@ export const api = {
     }>("get_session_status"),
   capturePreviewConfigure: (enabled: boolean, sourceId?: string, cameraId?: string, captureScreen = true, captureSystemAudio = false, micId?: string, micGainDb = 0) =>
     invokeTauri<void>("capture_preview_configure", { enabled, sourceId: sourceId ?? null, cameraId: cameraId ?? null, micId: micId ?? null, micGainDb, captureScreen, captureSystemAudio }),
+  capturePreviewSetMicGain: (micGainDb: number) =>
+    invokeTauri<void>("capture_preview_set_mic_gain", { micGainDb }),
   capturePreviewAudioLevels: () => invokeTauri<{ systemAudioPeakDb?: number; micPeakDb?: number }>("capture_preview_audio_levels"),
   studioPreviewAttach: (windowLabel: string, hitMode: PreviewHitMode = "consume") =>
     invokeTauri<PreviewStatus>("studio_preview_attach", { windowLabel, hitMode }),

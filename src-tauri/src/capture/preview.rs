@@ -14,6 +14,7 @@ extern "C" {
         mic_gain_db: f64,
     ) -> *mut std::ffi::c_char;
     fn aeroshoot_live_preview_stop();
+    fn aeroshoot_live_preview_set_mic_gain(mic_gain_db: f64);
     fn aeroshoot_live_preview_copy_levels_json() -> *mut std::ffi::c_char;
     fn aeroshoot_macos_free_string(value: *mut std::ffi::c_char);
 }
@@ -25,6 +26,20 @@ pub fn stop() {
     }
     #[cfg(target_os = "windows")]
     crate::capture::windows::preview::stop();
+}
+
+/// Change the microphone meter gain of the running preview without
+/// reopening any device. A no-op when no preview is running.
+pub fn set_mic_gain(mic_gain_db: f64) {
+    let mic_gain_db = mic_gain_db.clamp(-24.0, 24.0);
+    #[cfg(target_os = "macos")]
+    unsafe {
+        aeroshoot_live_preview_set_mic_gain(mic_gain_db);
+    }
+    #[cfg(target_os = "windows")]
+    crate::capture::windows::preview::set_mic_gain(mic_gain_db);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = mic_gain_db;
 }
 
 pub fn start(

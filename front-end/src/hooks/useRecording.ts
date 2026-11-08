@@ -191,6 +191,7 @@ export function useRecording() {
         micGainDb: settings.selectedMicId ? settings.micGainDb : undefined,
         videoBitrateBps: settings.videoBitrateMbps * 1_000_000,
         captureMouse: settings.captureMouse,
+        captureKeyboard: settings.captureKeyboard,
         startDelayMs,
         ...(recordCamera
           ? {

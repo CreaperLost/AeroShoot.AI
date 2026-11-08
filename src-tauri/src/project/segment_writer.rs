@@ -52,7 +52,13 @@ pub struct SegmentCommitResult {
     pub start_us: u64,
     pub end_us: u64,
     pub size_bytes: u64,
+    /// The media timescale journaled for the segment (zero when not native).
+    pub media_timescale: u32,
 }
+
+/// Passed as `timescale` to `commit_native_segment` to take it from the
+/// segment's own validated container instead of a caller-supplied value.
+pub const DETECT_TIMESCALE: u32 = 0;
 
 #[derive(Debug, Clone)]
 struct PendingPublication {
@@ -210,7 +216,7 @@ impl TrackSegmentWriter {
                 return Ok(result);
             }
         }
-        if host_anchor_us < 0 || timescale == 0 {
+        if host_anchor_us < 0 {
             return Err(invalid("Invalid native clock anchor".into()));
         }
         let filename = format!("{:06}.{}", u64::from(index) + 1, self.extension);
@@ -236,6 +242,13 @@ impl TrackSegmentWriter {
                 "Native segment has no duration or independent start".into(),
             ));
         }
+        // This is the one validation per segment: callers that do not know
+        // their timescale pass DETECT_TIMESCALE instead of parsing the file.
+        let timescale = if timescale == DETECT_TIMESCALE {
+            info.media_timescale.max(1)
+        } else {
+            timescale
+        };
         if self.take_fault(DurabilityFault::FailSync) {
             return Err(invalid("injected sync failure".into()));
         }
@@ -324,6 +337,7 @@ impl TrackSegmentWriter {
             start_us: pending.start_us,
             end_us: pending.end_us,
             size_bytes: pending.size_bytes,
+            media_timescale: pending.media_timescale,
         })
     }
 

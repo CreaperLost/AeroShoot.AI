@@ -2,7 +2,6 @@
 //! the pause/finalize/stop control channel, segment paths, and publication.
 use crate::capture::segments;
 use crate::project::manifest::TrackType;
-use crate::project::media_validator::MediaValidator;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -111,22 +110,20 @@ impl TrackContext {
             .join(format!("{:06}.{extension}.tmp", u64::from(index) + 1))
     }
 
-    /// Validate and hand a closed segment to the project journal.
+    /// Hand a closed segment to the project journal, which validates it once
+    /// and takes its media timescale from the container.
     pub fn publish(&self, index: u32, host_anchor_us: u64, path: &Path) -> Result<(), String> {
-        let timescale = MediaValidator::validate(path, self.track_type)
-            .map(|info| info.media_timescale)
-            .map_err(|e| format!("{} segment {} is invalid: {e}", self.track_id, index + 1))?;
         segments::publish_segment(
             self.track_id,
             index,
             i64::try_from(host_anchor_us).unwrap_or(i64::MAX),
-            timescale.max(1),
+            segments::DETECT_TIMESCALE,
             0,
             path,
         )
-        .map_err(|()| {
+        .map_err(|error| {
             format!(
-                "{} segment {} could not be committed",
+                "{} segment {} could not be committed: {error}",
                 self.track_id,
                 index + 1
             )
