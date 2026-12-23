@@ -1,6 +1,8 @@
 pub mod capture;
 pub mod commands;
 pub mod fixtures;
+#[cfg(target_os = "windows")]
+pub mod hotkeys;
 pub mod hud;
 pub mod project;
 pub mod session;
@@ -120,11 +122,27 @@ async fn start_recording(
     options: commands::StartRecordingOptions,
 ) -> Result<commands::StartRecordingResult, String> {
     let app_handle = app.clone();
+    // Out of the way at once, so the countdown is time to return to the game.
+    // A minimized web view also stops rendering.
+    let game_mode = options.game_mode;
+    let set_minimized = |minimized: bool| {
+        if let Some(window) = app.get_webview_window("main").filter(|_| game_mode) {
+            let _ = if minimized {
+                window.minimize()
+            } else {
+                window.unminimize()
+            };
+        }
+    };
+    set_minimized(true);
     let result = tauri::async_runtime::spawn_blocking(move || {
         commands::start_recording_impl(&app_handle.state::<AppState>(), options)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())
+    .and_then(|started| started)
+    // The error is shown in the window.
+    .inspect_err(|_| set_minimized(false))?;
     if let Some(session) = app.state::<AppState>().active_session.read().as_ref() {
         if let Some(window) = app.get_webview_window("main") {
             let title = commands::window_title_for_recording(Some(&session.project_name));
@@ -132,6 +150,25 @@ async fn start_recording(
         }
     }
     Ok(result)
+}
+
+/// Register the global recording keys the window wants right now. A press is
+/// sent back as a `recording-hotkey` event: the window knows the settings.
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn set_recording_hotkeys(app: tauri::AppHandle, record: bool, stop: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::Emitter;
+        hotkeys::set(record, stop, move |action| {
+            let _ = app.emit("recording-hotkey", action.name());
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, record, stop);
+        Ok(())
+    }
 }
 
 #[cfg(feature = "tauri-app")]
@@ -168,7 +205,9 @@ async fn stop_recording(app: tauri::AppHandle) -> Result<commands::StopRecording
 
 #[cfg(feature = "tauri-app")]
 #[tauri::command]
-async fn get_session_status(app: tauri::AppHandle) -> Result<commands::SessionStatusResult, String> {
+async fn get_session_status(
+    app: tauri::AppHandle,
+) -> Result<commands::SessionStatusResult, String> {
     off_main_thread(move || commands::get_session_status_impl(&app.state::<AppState>())).await
 }
 
@@ -386,6 +425,7 @@ pub fn run() {
             capture_preview_set_mic_gain,
             capture_preview_audio_levels,
             start_recording,
+            set_recording_hotkeys,
             pause_recording,
             resume_recording,
             stop_recording,

@@ -10,6 +10,7 @@ pub(super) mod frames;
 pub(super) mod gpu;
 mod keyboard;
 mod mouse;
+mod performance;
 mod screen;
 pub(super) mod screen_capture;
 mod track;
@@ -25,6 +26,7 @@ use clock::RecordingClock;
 use encoder::VideoFormat;
 use keyboard::{KeyboardConfig, KeyboardTracker};
 use mouse::{MouseConfig, MouseSource, MouseTracker};
+use performance::PerformanceGuard;
 use screen::ScreenOptions;
 use screen_capture::ScreenTarget;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +58,8 @@ pub struct WinCaptureSession {
     keyboard: Option<KeyboardTracker>,
     /// Keeps AeroShoot out of a display recording, as on macOS.
     _exclusion: Option<ExclusionGuard>,
+    /// Keeps Windows from throttling the recorder behind a full-screen app.
+    _performance: PerformanceGuard,
 }
 
 impl WinCaptureSession {
@@ -129,6 +133,10 @@ impl NativeCaptureSession for WinCaptureSession {
         if config.camera_id.is_none() {
             frames::clear_camera();
         }
+        if config.game_mode {
+            // Nothing feeds the preview, so it must not keep a stale picture.
+            frames::clear();
+        }
         let clock = RecordingClock::starting_after(config.start_delay_ms);
         let mut session = Self {
             clock,
@@ -137,6 +145,7 @@ impl NativeCaptureSession for WinCaptureSession {
             mouse: None,
             keyboard: None,
             _exclusion: None,
+            _performance: PerformanceGuard::begin(),
         };
         let started = (|| {
             // Pointer telemetry starts first: if the hook cannot be installed,
@@ -194,6 +203,8 @@ impl NativeCaptureSession for WinCaptureSession {
                         }),
                     },
                     show_cursor,
+                    live_preview: !config.game_mode,
+                    even_frames: config.game_mode,
                 };
                 session.add_track(&config, "screen", TrackType::Screen, |context, commands| {
                     screen::spawn(context, target, options, clock, commands)
@@ -214,7 +225,15 @@ impl NativeCaptureSession for WinCaptureSession {
                 };
                 let symbolic_link = camera_id.to_string();
                 session.add_track(&config, "webcam", TrackType::Webcam, |context, commands| {
-                    camera::spawn(context, symbolic_link, format, clock, commands)
+                    let live_preview = !config.game_mode;
+                    camera::spawn(
+                        context,
+                        symbolic_link,
+                        format,
+                        clock,
+                        commands,
+                        live_preview,
+                    )
                 })?;
             }
             if let Some(mic_id) = config.mic_id {

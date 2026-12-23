@@ -7,6 +7,7 @@
 use super::clock::{now_hns, RecordingClock, HNS_PER_SECOND};
 use super::encoder::VideoFormat;
 use super::frames::{self, CameraFrame};
+use super::performance::CaptureThreadPriority;
 use super::track::{next_command, TrackCommand, TrackContext};
 use super::video_track::VideoSegments;
 use crate::capture::windows::ComApartment;
@@ -32,6 +33,7 @@ pub fn spawn(
     format: VideoFormat,
     clock: RecordingClock,
     commands: Receiver<TrackCommand>,
+    live_preview: bool,
 ) -> Result<JoinHandle<()>, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
@@ -48,7 +50,8 @@ pub fn spawn(
                 let _ = ready_tx.send(Err(format!("Media Foundation is unavailable: {error}")));
                 return;
             }
-            match CameraRecorder::open(context, &symbolic_link, format, clock) {
+            let _priority = CaptureThreadPriority::raise();
+            match CameraRecorder::open(context, &symbolic_link, format, clock, live_preview) {
                 Ok(recorder) => {
                     let _ = ready_tx.send(Ok(()));
                     recorder.run(&commands);
@@ -189,6 +192,8 @@ struct CameraRecorder {
     video: VideoSegments,
     width: u32,
     height: u32,
+    /// Feed the live preview while recording (off in game mode).
+    live_preview: bool,
     last_preview: Option<Instant>,
 }
 
@@ -200,6 +205,7 @@ impl CameraRecorder {
         symbolic_link: &str,
         format: VideoFormat,
         clock: RecordingClock,
+        live_preview: bool,
     ) -> Result<Self, String> {
         let (source, reader) = open_reader(symbolic_link, format.width, format.height, format.fps)?;
         let video = VideoSegments::new(&context, format, None)?;
@@ -213,6 +219,7 @@ impl CameraRecorder {
             video,
             width: format.width,
             height: format.height,
+            live_preview,
             last_preview: None,
         })
     }
@@ -258,9 +265,10 @@ impl CameraRecorder {
         };
         let arrival = now_hns();
         self.context.stats.record_sample();
-        if self
-            .last_preview
-            .is_none_or(|last| last.elapsed() >= PREVIEW_INTERVAL)
+        if self.live_preview
+            && self
+                .last_preview
+                .is_none_or(|last| last.elapsed() >= PREVIEW_INTERVAL)
         {
             if let Some(frame) = preview_frame(&sample, self.width, self.height) {
                 frames::offer_camera(frame);

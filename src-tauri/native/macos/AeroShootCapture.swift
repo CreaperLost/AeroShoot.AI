@@ -76,7 +76,7 @@ public typealias CCharBuffer256 = (
   Int8, Int8, Int8, Int8, Int8, Int8, Int8, Int8,
   Int8, Int8, Int8, Int8, Int8, Int8, Int8, Int8,
   Int8, Int8, Int8, Int8, Int8, Int8, Int8, Int8,
-  Int8, Int8, Int8, Int8, Int8, Int8, Int8, Int8,
+  Int8, Int8, Int8, Int8, Int8, Int8, Int8, Int8
 )
 
 // Result returned from encoder / finalization operations.

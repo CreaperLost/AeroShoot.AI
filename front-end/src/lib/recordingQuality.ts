@@ -32,14 +32,21 @@ const QUALITY_KEY = "aeroshoot.recordingQuality";
 const pick = <T>(allowed: readonly T[], value: unknown, fallback: T): T =>
   (allowed as readonly unknown[]).includes(value) ? (value as T) : fallback;
 
+/** Known values from stored settings; anything else becomes the fallback. */
+export function parseRecordingQuality(
+  raw: Partial<RecordingQuality> | null | undefined,
+  fallback: RecordingQuality = DEFAULT_QUALITY,
+): RecordingQuality {
+  return {
+    fps: pick<number>(FRAME_RATES, raw?.fps, fallback.fps),
+    resolution: pick<Resolution>(RESOLUTIONS, raw?.resolution, fallback.resolution),
+    videoBitrateMbps: pick<number>(BITRATES_MBPS, raw?.videoBitrateMbps, fallback.videoBitrateMbps),
+  };
+}
+
 export function loadRecordingQuality(): RecordingQuality {
   try {
-    const raw = JSON.parse(localStorage.getItem(QUALITY_KEY) ?? "null") as Partial<RecordingQuality> | null;
-    return {
-      fps: pick<number>(FRAME_RATES, raw?.fps, DEFAULT_QUALITY.fps),
-      resolution: pick<Resolution>(RESOLUTIONS, raw?.resolution, DEFAULT_QUALITY.resolution),
-      videoBitrateMbps: pick<number>(BITRATES_MBPS, raw?.videoBitrateMbps, DEFAULT_QUALITY.videoBitrateMbps),
-    };
+    return parseRecordingQuality(JSON.parse(localStorage.getItem(QUALITY_KEY) ?? "null"));
   } catch {
     return { ...DEFAULT_QUALITY };
   }
@@ -143,14 +150,21 @@ export const DEFAULT_CAMERA_QUALITY: CameraQuality = { resolution: "720p", fps: 
 
 const CAMERA_QUALITY_KEY = "aeroshoot.cameraQuality";
 
+/** Known values from stored settings; anything else becomes the fallback. */
+export function parseCameraQuality(
+  raw: Partial<CameraQuality> | null | undefined,
+  fallback: CameraQuality = DEFAULT_CAMERA_QUALITY,
+): CameraQuality {
+  return {
+    resolution: pick<CameraResolution>(CAMERA_RESOLUTIONS, raw?.resolution, fallback.resolution),
+    fps: pick<number>(CAMERA_FRAME_RATES, raw?.fps, fallback.fps),
+    bitrateMbps: pick<number>(CAMERA_BITRATES_MBPS, raw?.bitrateMbps, fallback.bitrateMbps),
+  };
+}
+
 export function loadCameraQuality(): CameraQuality {
   try {
-    const raw = JSON.parse(localStorage.getItem(CAMERA_QUALITY_KEY) ?? "null") as Partial<CameraQuality> | null;
-    return {
-      resolution: pick<CameraResolution>(CAMERA_RESOLUTIONS, raw?.resolution, DEFAULT_CAMERA_QUALITY.resolution),
-      fps: pick<number>(CAMERA_FRAME_RATES, raw?.fps, DEFAULT_CAMERA_QUALITY.fps),
-      bitrateMbps: pick<number>(CAMERA_BITRATES_MBPS, raw?.bitrateMbps, DEFAULT_CAMERA_QUALITY.bitrateMbps),
-    };
+    return parseCameraQuality(JSON.parse(localStorage.getItem(CAMERA_QUALITY_KEY) ?? "null"));
   } catch {
     return { ...DEFAULT_CAMERA_QUALITY };
   }

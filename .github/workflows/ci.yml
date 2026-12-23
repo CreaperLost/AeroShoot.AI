@@ -39,7 +39,7 @@ jobs:
         include:
           # Apple Silicon runner: builds and links the real Swift capture bridge.
           - name: macOS arm64
-            os: macos-14
+            os: macos-15
           - name: Windows x64
             os: windows-latest
     runs-on: ${{ matrix.os }}

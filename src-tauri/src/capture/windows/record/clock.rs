@@ -23,6 +23,17 @@ pub fn now_hns() -> u64 {
     ((counter.max(0) as u128 * HNS_PER_SECOND as u128) / frequency() as u128) as u64
 }
 
+/// When tick `index` of a constant frame rate falls, counted from tick zero.
+/// Computed whole: adding up a rounded interval drifts off the frame rate.
+pub fn tick_hns(index: u64, fps: u32) -> u64 {
+    index * HNS_PER_SECOND / u64::from(fps.max(1))
+}
+
+/// The first tick at or after `hns`.
+pub fn tick_at_or_after(hns: u64, fps: u32) -> u64 {
+    (hns * u64::from(fps.max(1))).div_ceil(HNS_PER_SECOND)
+}
+
 pub fn hns_to_us(hns: u64) -> u64 {
     hns / 10
 }
@@ -38,6 +49,14 @@ impl RecordingClock {
     pub fn starting_after(delay_ms: u32) -> Self {
         Self {
             start_hns: now_hns() + u64::from(delay_ms) * 10_000,
+        }
+    }
+
+    /// A recording that began `us` microseconds ago.
+    #[cfg(test)]
+    pub fn started_ago(us: u64) -> Self {
+        Self {
+            start_hns: now_hns() - us * 10,
         }
     }
 
@@ -67,6 +86,20 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let elapsed = now_hns() - first;
         assert!((150_000..2_000_000).contains(&elapsed), "{elapsed}");
+    }
+
+    #[test]
+    fn ticks_stay_on_the_frame_rate() {
+        for fps in [24, 30, 60, 144] {
+            // An hour, to the unit.
+            let hour = 3_600 * u64::from(fps);
+            assert_eq!(tick_hns(hour, fps), 3_600 * HNS_PER_SECOND);
+            for tick in [0, 1, 2, 7, hour + 1] {
+                let at = tick_hns(tick, fps);
+                assert_eq!(tick_at_or_after(at, fps), tick);
+                assert_eq!(tick_at_or_after(at + 1, fps), tick + 1);
+            }
+        }
     }
 
     #[test]

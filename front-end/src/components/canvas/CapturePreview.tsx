@@ -15,8 +15,21 @@ function configurePreview(...args: PreviewConfiguration) {
   configuration = next;
   return next;
 }
+
+/** Whether the window can be seen; a minimized app must not keep capturing. */
+function usePageVisible() {
+  const [visible, setVisible] = useState(() => !document.hidden);
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return visible;
+}
+
 export function CapturePreview({ sourceId, cameraId, micId, micGainDb = 0, captureScreen = true, captureSystemAudio = false, enabled, surfaceVisible = true }: { sourceId?: string; cameraId?: string; micId?: string; micGainDb?: number; captureScreen?: boolean; captureSystemAudio?: boolean; enabled: boolean; surfaceVisible?: boolean }) {
   const [error, setError] = useState<string>();
+  const pageVisible = usePageVisible();
   // Gain only scales the live meter: it is read when devices (re)open and is
   // otherwise updated in place, never by restarting capture.
   const gain = useRef(micGainDb);
@@ -25,14 +38,14 @@ export function CapturePreview({ sourceId, cameraId, micId, micGainDb = 0, captu
     if (!isTauriEnvironment()) return;
     let active = true;
     setError(undefined);
-    void configurePreview(enabled && Boolean(sourceId) && (captureScreen || captureSystemAudio || Boolean(cameraId) || Boolean(micId)), sourceId, cameraId, captureScreen, captureSystemAudio, micId, gain.current)
+    void configurePreview(enabled && pageVisible && Boolean(sourceId) && (captureScreen || captureSystemAudio || Boolean(cameraId) || Boolean(micId)), sourceId, cameraId, captureScreen, captureSystemAudio, micId, gain.current)
       // The slider may have moved while the devices were opening.
       .then(() => { if (active && micId) return api.capturePreviewSetMicGain(gain.current); })
       .catch(err => {
         if (active) setError(String(err));
       });
     return () => { active = false; void configurePreview(false).catch(() => undefined); };
-  }, [sourceId, cameraId, micId, captureScreen, captureSystemAudio, enabled]);
+  }, [sourceId, cameraId, micId, captureScreen, captureSystemAudio, enabled, pageVisible]);
   useEffect(() => {
     if (!isTauriEnvironment() || !micId) return;
     void api.capturePreviewSetMicGain(micGainDb).catch(() => undefined);

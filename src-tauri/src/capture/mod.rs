@@ -270,6 +270,8 @@ pub struct NativeRecordingConfig<'a> {
     /// Record shortcuts and typing activity (never typed text) to
     /// `telemetry/keys.jsonl` (screen recordings only).
     pub capture_keyboard: bool,
+    /// Recording a game: no live preview while recording. Windows only.
+    pub game_mode: bool,
     /// Hide the OS cursor from screen capture; the editor redraws it from telemetry.
     pub hide_cursor: bool,
     /// Countdown before recording begins; every source warms up during it.

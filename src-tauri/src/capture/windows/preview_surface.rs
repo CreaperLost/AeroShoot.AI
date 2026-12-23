@@ -756,7 +756,9 @@ mod on_screen {
     /// (r, g, b) of the composed desktop at client point (x, y) of `hwnd`,
     /// read through Windows Graphics Capture: what a viewer actually sees.
     fn pixel(hwnd: HWND, x: i32, y: i32) -> (u8, u8, u8) {
-        use crate::capture::windows::record::screen_capture::{ScreenCapture, ScreenTarget};
+        use crate::capture::windows::record::screen_capture::{
+            Keep, Pick, ScreenCapture, ScreenTarget,
+        };
         let mut point = POINT { x, y };
         unsafe {
             let _ = ClientToScreen(hwnd, &mut point);
@@ -766,11 +768,12 @@ mod on_screen {
             &gpu,
             ScreenTarget::from_source_id("display:1").unwrap(),
             false,
+            Keep::Newest,
         )
         .unwrap();
         let mut result = None;
         for _ in 0..100 {
-            let _ = capture.drain(|texture, _| {
+            let _ = capture.take(Pick::Newest, |texture, _| {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { texture.GetDesc(&mut desc) };
                 desc.Usage = D3D11_USAGE_STAGING;
@@ -935,7 +938,9 @@ mod on_screen {
     #[test]
     #[ignore = "diagnostic: screenshots a running window"]
     fn snapshot_window() {
-        use crate::capture::windows::record::screen_capture::{ScreenCapture, ScreenTarget};
+        use crate::capture::windows::record::screen_capture::{
+            Keep, Pick, ScreenCapture, ScreenTarget,
+        };
         let title = std::env::var("AEROSHOOT_SNAPSHOT_TITLE").unwrap();
         let path = std::env::var("AEROSHOOT_SNAPSHOT_PATH").unwrap();
         // A window by title prefix, or a source ID such as `display:1`.
@@ -955,11 +960,12 @@ mod on_screen {
             &gpu,
             ScreenTarget::from_source_id(&source.id).unwrap(),
             false,
+            Keep::Newest,
         )
         .unwrap();
         let mut image = None;
         for _ in 0..100 {
-            let _ = capture.drain(|texture, (width, height)| {
+            let _ = capture.take(Pick::Newest, |texture, (width, height)| {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { texture.GetDesc(&mut desc) };
                 desc.Usage = D3D11_USAGE_STAGING;

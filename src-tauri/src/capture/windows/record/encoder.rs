@@ -207,12 +207,55 @@ mod tests {
         assert_eq!(VideoFormat::automatic_bitrate(1920, 1080, 30), 12_441_600);
         assert_eq!(VideoFormat::automatic_bitrate(640, 360, 30), 4_000_000);
     }
+
+    /// Encode `frames` small black pictures back to back.
+    fn encode(path: &Path, fps: u32, frames: u64) -> (PathBuf, u64) {
+        let format = VideoFormat {
+            width: 320,
+            height: 180,
+            fps,
+            bitrate_bps: 1_000_000,
+        };
+        let tick = |index| crate::capture::windows::record::clock::tick_hns(index, fps);
+        let mut segment = H264Segment::create(path, format, None).unwrap();
+        for frame in 0..frames {
+            let sample = unsafe {
+                let buffer = MFCreateMemoryBuffer(320 * 180 * 3 / 2).unwrap();
+                buffer.SetCurrentLength(320 * 180 * 3 / 2).unwrap();
+                let sample = MFCreateSample().unwrap();
+                sample.AddBuffer(&buffer).unwrap();
+                sample
+            };
+            segment
+                .write_sample(&sample, tick(frame), tick(frame + 1) - tick(frame))
+                .unwrap();
+        }
+        let written_us = segment.duration_us();
+        (segment.finish().unwrap(), written_us)
+    }
+
+    #[test]
+    #[ignore = "needs an H.264 encoder"]
+    fn container_duration_matches_the_frames_written() {
+        use crate::project::manifest::TrackType;
+        use crate::project::media_validator::MediaValidator;
+        let _com = crate::capture::windows::ComApartment::enter().unwrap();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        for (fps, frames) in [(24, 1320), (30, 90), (60, 3300)] {
+            let path = dir.path().join(format!("{fps}-{frames}.mp4.tmp"));
+            let (path, written_us) = encode(&path, fps, frames);
+            let info = MediaValidator::validate(&path, TrackType::Screen).unwrap();
+            assert_eq!(info.duration_us, written_us, "{fps} fps, {frames} frames");
+        }
+    }
 }
 
 #[cfg(test)]
 mod timing {
     use super::*;
     use crate::capture::windows::record::gpu::Converter;
+    use ::windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use std::time::Instant;
 
     #[test]
@@ -221,6 +264,7 @@ mod timing {
         let _com = crate::capture::windows::ComApartment::enter().unwrap();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).unwrap() };
         let gpu = crate::capture::windows::record::gpu::shared().unwrap();
+        let source = gpu.texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
         let mut converter = Converter::new(&gpu, (1920, 1080), (1920, 1080), 60).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let format = VideoFormat {
@@ -240,7 +284,7 @@ mod timing {
             let created = t.elapsed();
             let t = Instant::now();
             for frame in 0..600u64 {
-                let texture = converter.convert().unwrap();
+                let texture = converter.convert(&source, (1920, 1080)).unwrap();
                 segment
                     .write_texture(&texture, frame * 166_666, 166_666)
                     .unwrap();

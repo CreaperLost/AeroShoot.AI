@@ -223,6 +223,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: false,
             capture_keyboard: false,
+            game_mode: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };
