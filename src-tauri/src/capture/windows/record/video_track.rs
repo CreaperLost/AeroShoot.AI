@@ -17,12 +17,26 @@ struct OpenVideo {
     origin_hns: u64,
 }
 
+struct HeldSample {
+    sample: IMFSample,
+    anchor_us: u64,
+    time_hns: u64,
+    /// What the driver says, for when no next sample follows.
+    duration_hns: u64,
+}
+
+/// A camera that delivers nothing for longer than this has stalled: its last
+/// picture is not stretched over the hole.
+const MAX_SAMPLE_HNS: u64 = 10_000_000;
+
 pub struct VideoSegments {
     context: TrackContext,
     format: VideoFormat,
     device_manager: Option<SharedDeviceManager>,
     publisher: Publisher,
     segment: Option<OpenVideo>,
+    /// The newest camera sample, until the next one tells how long it lasted.
+    held: Option<HeldSample>,
     prepared: Option<H264Segment>,
     preparing: Option<Receiver<Result<H264Segment, String>>>,
     next_index: u32,
@@ -42,6 +56,7 @@ impl VideoSegments {
             publisher: Publisher::start(context)?,
             device_manager,
             segment: None,
+            held: None,
             prepared: None,
             preparing: None,
             next_index: 0,
@@ -77,7 +92,10 @@ impl VideoSegments {
         self.rotate_if_full()
     }
 
-    /// Encode an NV12 sample captured at source time `time_hns`.
+    /// Encode an NV12 sample captured at source time `time_hns`. It is held
+    /// until the next one arrives, so it lasts exactly until then: a driver's
+    /// `duration_hns` is nominal and would add up to a drift, and would end
+    /// the segment before or after the next one starts.
     pub fn write_sample(
         &mut self,
         sample: &IMFSample,
@@ -85,12 +103,26 @@ impl VideoSegments {
         time_hns: u64,
         duration_hns: u64,
     ) -> Result<(), String> {
+        let held = self.held.replace(HeldSample {
+            sample: sample.clone(),
+            anchor_us,
+            time_hns,
+            duration_hns,
+        });
+        match held {
+            Some(held) => self.encode_held(held, Some(time_hns)),
+            None => Ok(()),
+        }
+    }
+
+    fn encode_held(&mut self, held: HeldSample, next_hns: Option<u64>) -> Result<(), String> {
         let track = self.context.track_id;
-        let segment = self.open(anchor_us, time_hns)?;
-        let media_time = media_time(segment, time_hns);
+        let duration_hns = sample_duration(held.time_hns, held.duration_hns, next_hns);
+        let segment = self.open(held.anchor_us, held.time_hns)?;
+        let media_time = media_time(segment, held.time_hns);
         segment
             .encoder
-            .write_sample(sample, media_time, duration_hns)
+            .write_sample(&held.sample, media_time, duration_hns)
             .map_err(|e| format!("{track} encoding failed: {e}"))?;
         self.rotate_if_full()
     }
@@ -98,6 +130,15 @@ impl VideoSegments {
     /// Close the open segment and hand it to the publisher; `reply` hears
     /// once it is committed.
     pub fn close(&mut self, reply: Option<Reply>) -> Result<(), String> {
+        if let Some(held) = self.held.take() {
+            if let Err(error) = self.encode_held(held, None) {
+                return self.publisher.close(Err(error), reply);
+            }
+        }
+        self.close_segment(reply)
+    }
+
+    fn close_segment(&mut self, reply: Option<Reply>) -> Result<(), String> {
         let closed = match self.segment.take() {
             None => None,
             Some(segment) if segment.encoder.frames() == 0 => {
@@ -152,7 +193,7 @@ impl VideoSegments {
             .as_ref()
             .is_some_and(|s| s.encoder.duration_us() >= SEGMENT_TARGET_US)
         {
-            self.close(None)?;
+            self.close_segment(None)?;
         }
         Ok(())
     }
@@ -193,6 +234,14 @@ impl VideoSegments {
     }
 }
 
+/// How long a camera sample is shown: until the next one, if that is known.
+fn sample_duration(time_hns: u64, nominal_hns: u64, next_hns: Option<u64>) -> u64 {
+    next_hns
+        .and_then(|next| next.checked_sub(time_hns))
+        .filter(|elapsed| (1..=MAX_SAMPLE_HNS).contains(elapsed))
+        .unwrap_or(nominal_hns)
+}
+
 /// Media time for a sample, never before the end of the previous one (a
 /// camera timestamp can step back across a driver glitch).
 fn media_time(segment: &OpenVideo, time_hns: u64) -> u64 {
@@ -213,4 +262,19 @@ fn create_encoder(
         manager.as_ref().map(|m| &m.0),
     )
     .map_err(|e| format!("Could not start the {} encoder: {e}", context.track_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_lasts_until_the_next_one() {
+        assert_eq!(sample_duration(1_000, 333_333, Some(334_100)), 333_100);
+        // A dropped frame, a stall, a step back, and the end of the track.
+        assert_eq!(sample_duration(0, 333_333, Some(666_666)), 666_666);
+        assert_eq!(sample_duration(0, 333_333, Some(20_000_000)), 333_333);
+        assert_eq!(sample_duration(500, 333_333, Some(400)), 333_333);
+        assert_eq!(sample_duration(0, 333_333, None), 333_333);
+    }
 }

@@ -883,6 +883,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: true,
             capture_keyboard: true,
+            game_mode: false,
             hide_cursor: false,
             start_delay_ms: 3_000,
             camera_width: None,
@@ -905,6 +906,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: true,
             capture_keyboard: true,
+            game_mode: false,
             hide_cursor: false,
             ..cfg
         };

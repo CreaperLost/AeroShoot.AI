@@ -1,12 +1,15 @@
 import React, { useCallback, useState } from "react";
 import { ChevronRight, Settings } from "lucide-react";
 import { DeviceControlDeck } from "../recording-hud/DeviceControlDeck";
+import { RecordingModeControl } from "../recording-hud/RecordingModeControl";
 import { useDefaultProjectDir } from "../recording-hud/ProjectDestinationBar";
 import { RecordingSettingsDialog, useSettingsSummary } from "../recording-hud/RecordingSettingsDialog";
 import { CapturePreview } from "../canvas/CapturePreview";
 import { RecordingFloatingDock } from "../recording-hud/RecordingFloatingDock";
 import { CaptureHealthBar } from "../recording-hud/CaptureHealthBar";
 import { RecordingController } from "../../hooks/useRecording";
+import { useRecordingHotkeys } from "../../hooks/useRecordingHotkeys";
+import { hostPlatform } from "../../lib/platform";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { CaptureSource, CameraDevice, AudioDevice, PermissionBundle } from "../../lib/types";
 import { api } from "../../lib/ipc";
@@ -60,6 +63,8 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
 
   const isRecording = sessionState === "recording";
   const isPaused = sessionState === "paused";
+  // Nothing is previewed while a game records; see NativeRecordingConfig::game_mode.
+  const previewPaused = settings.mode === "gaming" && (sessionState !== "idle" && sessionState !== "error");
   const isTransitioning = sessionState === "preparing" || sessionState === "stopping";
 
   const isScreenBlocked =
@@ -80,7 +85,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
     return undefined;
   })();
 
-  const handleStart = async () => {
+  const handleStart = async (options?: { countdown?: boolean }) => {
     const needsCameraPermission =
       settings.cameraBubble.enabled && permissions.camera === "notDetermined";
     const needsMicrophonePermission =
@@ -93,8 +98,20 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
         microphone: needsMicrophonePermission,
       });
     }
-    await startRecording();
+    await startRecording(options);
   };
+
+  // The countdown is time to switch to the game; with the key you are in it.
+  const hotkeysOn = settings.hotkeys && hostPlatform === "windows";
+  const hotkeyError = useRecordingHotkeys({
+    enabled: hotkeysOn,
+    sessionState,
+    canStart,
+    onStart: () => handleStart({ countdown: false }),
+    onPause: pauseRecording,
+    onResume: resumeRecording,
+    onStop: stopRecording,
+  });
 
   const settingsSummary = useSettingsSummary(cameraUsable);
 
@@ -111,7 +128,9 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
           draws above web content, so nothing interactive may overlap it. */}
       <section aria-label="Preview" className="flex min-h-0 min-w-0 flex-col gap-2 bg-studio-950 px-4 pb-4 pt-3">
         <p className="shrink-0 truncate text-xs text-studio-400">
-          {selectedSource
+          {previewPaused
+            ? "Preview is off while recording a game, to keep your frame rate up"
+            : selectedSource
             ? `${selectedSource.name} · ${selectedSource.width}×${selectedSource.height}`
             : "No screen — recording camera and audio only"}
         </p>
@@ -124,7 +143,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
             micId={permissions.microphone === "authorized" ? settings.selectedMicId ?? undefined : undefined}
             micGainDb={settings.micGainDb}
             enabled={previewEnabled}
-            surfaceVisible={!previewHidden && !settingsOpen}
+            surfaceVisible={!previewHidden && !settingsOpen && !previewPaused}
           />
         </div>
       </section>
@@ -137,6 +156,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
               {enumerationError}
             </p>
           )}
+          <RecordingModeControl disabled={isRecording || isPaused || isTransitioning} />
           <h2 className="text-sm font-medium text-white">What to record</h2>
           <DeviceControlDeck
             sources={sources}
@@ -197,6 +217,11 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
             />
           )}
           {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
+          {hotkeysOn && (
+            <p className={`text-xs ${hotkeyError ? "text-amber-300" : "text-studio-400"}`}>
+              {hotkeyError ?? "Page Up: record, pause, resume · Page Down: end recording"}
+            </p>
+          )}
           <RecordingFloatingDock
             sessionState={sessionState}
             elapsedMs={elapsedMs}
@@ -204,7 +229,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
             canStart={canStart}
             sessionOwned={sessionOwned}
             disabledReason={disabledReason}
-            onStart={handleStart}
+            onStart={() => void handleStart()}
             onPause={pauseRecording}
             onResume={resumeRecording}
             onStop={() => void stopRecording()}

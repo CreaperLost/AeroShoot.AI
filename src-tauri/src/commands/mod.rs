@@ -203,6 +203,10 @@ pub struct StartRecordingOptions {
     /// track. On by default.
     #[serde(default = "default_true")]
     pub capture_keyboard: bool,
+    /// Recording a game: the recorder window is minimized and nothing is
+    /// previewed while recording. Off by default.
+    #[serde(default)]
+    pub game_mode: bool,
     /// Countdown in milliseconds before recording begins (at most 10 s).
     /// Every source starts at once and warms up during it.
     #[serde(default)]
@@ -839,6 +843,7 @@ pub fn start_recording_impl(
             video_bitrate_bps,
             capture_mouse: options.capture_mouse,
             capture_keyboard: options.capture_keyboard,
+            game_mode: options.game_mode,
             hide_cursor,
             start_delay_ms: u32::try_from(
                 recording_due
@@ -1129,7 +1134,10 @@ pub fn pause_recording_impl(state: &AppState) -> Result<SessionStateResult, Stri
     // keeps running; the command lock still keeps every other lifecycle
     // command, and so every writer of `active_session`, out.
     let session_guard = RwLockWriteGuard::downgrade(session_guard);
-    let native_result = match session_guard.as_ref().and_then(|s| s.native_session.as_ref()) {
+    let native_result = match session_guard
+        .as_ref()
+        .and_then(|s| s.native_session.as_ref())
+    {
         Some(native) if !native_already_finalized => Some(native.pause_and_finalize()),
         // Already finalized: retry only the journal ack.
         _ => None,
@@ -1522,18 +1530,19 @@ pub fn stop_recording_impl(state: &AppState) -> Result<StopRecordingResult, Stri
         .root_path()
         .join("telemetry/events.jsonl")
         .exists();
-    let mouse_stream = if session.project_bundle.manifest().cursor_mode.is_some() && telemetry_recorded {
-        match crate::telemetry::reader::read_telemetry(session.project_bundle.root_path()) {
-            Ok(stream) => Some(stream),
-            Err(error) => {
-                let _ = state.state_machine.transition_to(SessionState::Error);
-                *state.active_session.write() = Some(session);
-                return Err(format!("Mouse telemetry qualification failed: {error}"));
+    let mouse_stream =
+        if session.project_bundle.manifest().cursor_mode.is_some() && telemetry_recorded {
+            match crate::telemetry::reader::read_telemetry(session.project_bundle.root_path()) {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    let _ = state.state_machine.transition_to(SessionState::Error);
+                    *state.active_session.write() = Some(session);
+                    return Err(format!("Mouse telemetry qualification failed: {error}"));
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let qualification = crate::project::build_capture_qualification_report(
         session.project_bundle.manifest(),
         &final_records,
@@ -1826,6 +1835,7 @@ mod tests {
         )
         .unwrap();
         assert!(!off.capture_keyboard);
+        assert!(!off.game_mode, "game mode is opt-in");
     }
 
     #[test]
@@ -1845,6 +1855,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: true,
             capture_keyboard: true,
+            game_mode: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -1859,6 +1870,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: true,
             capture_keyboard: true,
+            game_mode: false,
             start_delay_ms: 0,
             camera: Default::default(),
             ..opt.clone()
@@ -1900,6 +1912,7 @@ mod tests {
             video_bitrate_bps: None,
             capture_mouse: true,
             capture_keyboard: true,
+            game_mode: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -2029,6 +2042,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2061,6 +2075,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2084,6 +2099,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2111,6 +2127,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2136,6 +2153,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2175,6 +2193,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2229,6 +2248,7 @@ mod tests {
                 video_bitrate_bps: None,
                 capture_mouse: true,
                 capture_keyboard: true,
+                game_mode: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },

@@ -65,6 +65,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Shader compiler for examples/game_bench.rs only.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D_Fxc", "Win32_System_Diagnostics_ToolHelp"] }
+
 [build-dependencies]
 tauri-build = { version = "2.0.0", optional = true , features = [] }
 

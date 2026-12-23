@@ -21,7 +21,21 @@ import {
   saveRecordingQuality,
 } from "../lib/recordingQuality";
 
+import {
+  COUNTDOWN_SECONDS,
+  loadModeSettings,
+  loadRecordingMode,
+  MODE_PRESETS,
+  RecordingMode,
+  saveModeSettings,
+  saveRecordingMode,
+} from "../lib/recordingMode";
+
 interface SettingsStore {
+  /** Tutorial or gaming; each keeps its own quality, tracking and countdown. */
+  mode: RecordingMode;
+  /** Page Up / Page Down control recording from any app (Windows). */
+  hotkeys: boolean;
   selectedSourceId: string | null;
   availableSourceFallbackId: string | null;
   selectedCameraId: string | null;
@@ -64,6 +78,8 @@ interface SettingsStore {
   setSelectedCameraId: (id: string | null) => void;
   setSelectedMicId: (id: string | null) => void;
   setCaptureSystemAudio: (enabled: boolean) => void;
+  setMode: (mode: RecordingMode) => void;
+  setHotkeys: (enabled: boolean) => void;
   setFps: (fps: number) => void;
   setResolution: (res: Resolution) => void;
   setVideoBitrateMbps: (mbps: number) => void;
@@ -88,14 +104,16 @@ const initialQuality = loadRecordingQuality();
 const initialCameraQuality = loadCameraQuality();
 
 const CAPTURE_MOUSE_KEY = "aeroshoot.captureMouse";
+const HOTKEYS_KEY = "aeroshoot.hotkeys";
 const CAPTURE_KEYBOARD_KEY = "aeroshoot.captureKeyboard";
 
-/** A remembered on/off choice that defaults to on. */
-function loadEnabled(key: string): boolean {
+/** A remembered on/off choice. */
+function loadEnabled(key: string, fallback = true): boolean {
   try {
-    return localStorage.getItem(key) !== "false";
+    const stored = localStorage.getItem(key);
+    return stored === null ? fallback : stored !== "false";
   } catch {
-    return true;
+    return fallback;
   }
 }
 
@@ -115,7 +133,7 @@ function saveCamera(state: SettingsStore) {
   });
 }
 
-export const COUNTDOWN_SECONDS = [0, 3, 5] as const;
+export { COUNTDOWN_SECONDS };
 const COUNTDOWN_KEY = "aeroshoot.countdownSeconds";
 const DEFAULT_COUNTDOWN_SECONDS = 3;
 
@@ -138,6 +156,8 @@ function saveCountdownSeconds(seconds: number) {
 }
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
+  mode: loadRecordingMode(),
+  hotkeys: loadEnabled(HOTKEYS_KEY, MODE_PRESETS[loadRecordingMode()].hotkeys),
   selectedSourceId: null,
   availableSourceFallbackId: null,
   selectedCameraId: null,
@@ -192,6 +212,41 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   setSelectedCameraId: (id) => set({ selectedCameraId: id }),
   setSelectedMicId: (id) => set({ selectedMicId: id }),
   setCaptureSystemAudio: (enabled) => set({ captureSystemAudio: enabled }),
+  setMode: (mode) => {
+    const state = get();
+    if (mode === state.mode) return;
+    saveModeSettings(state.mode, {
+      screen: { fps: state.fps, resolution: state.resolution, videoBitrateMbps: state.videoBitrateMbps },
+      camera: {
+        resolution: state.cameraResolution,
+        fps: state.cameraFps,
+        bitrateMbps: state.cameraBitrateMbps,
+      },
+      captureMouse: state.captureMouse,
+      captureKeyboard: state.captureKeyboard,
+      countdownSeconds: state.countdownSeconds,
+      hotkeys: state.hotkeys,
+    });
+    const next = loadModeSettings(mode);
+    set({
+      mode,
+      ...next.screen,
+      cameraResolution: next.camera.resolution,
+      cameraFps: next.camera.fps,
+      cameraBitrateMbps: next.camera.bitrateMbps,
+    });
+    saveRecordingMode(mode);
+    saveRecordingQuality(next.screen);
+    saveCameraQuality(next.camera);
+    state.setCaptureMouse(next.captureMouse);
+    state.setCaptureKeyboard(next.captureKeyboard);
+    state.setCountdownSeconds(next.countdownSeconds);
+    state.setHotkeys(next.hotkeys);
+  },
+  setHotkeys: (hotkeys) => {
+    set({ hotkeys });
+    saveEnabled(HOTKEYS_KEY, hotkeys);
+  },
   setFps: (fps) => {
     set({ fps });
     saveRecordingQuality(get());

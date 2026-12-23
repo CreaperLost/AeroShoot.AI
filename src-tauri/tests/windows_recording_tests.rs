@@ -34,6 +34,7 @@ fn options(mic_id: Option<String>, capture_system_audio: bool) -> StartRecording
         video_bitrate_bps: None,
         capture_mouse: false,
         capture_keyboard: false,
+        game_mode: false,
         start_delay_ms: 0,
         camera: Default::default(),
     }
@@ -268,7 +269,7 @@ fn records_all_sources_with_countdown_and_rotation() {
         assert_eq!(track_segments.len(), 3, "{track}");
         for pair in track_segments.windows(2) {
             let gap = pair[1].1 as i64 - pair[0].2 as i64;
-            assert!(gap.abs() < 100_000, "{track} gap {gap} between {pair:?}");
+            assert!(gap.abs() <= 1, "{track} gap {gap} between {pair:?}");
         }
         for (_, start_us, end_us, _) in &track_segments {
             assert!(end_us - start_us <= 60_000_000);
@@ -282,6 +283,121 @@ fn records_all_sources_with_countdown_and_rotation() {
     let report = std::fs::read_to_string(project.join("qualification.json")).unwrap();
     println!("{report}");
     assert!(report.contains("\"passed\": true"));
+}
+
+/// Record past one 55 s rotation, then check that every track's second
+/// segment starts exactly where its first one ends.
+fn record_across_a_rotation(state: &AppState, opts: StartRecordingOptions) -> std::path::PathBuf {
+    let started = start_recording_impl(state, opts).unwrap();
+    std::thread::sleep(Duration::from_secs(57));
+    println!("status before stop: {:?}", get_session_status_impl(state));
+    stop_recording_impl(state).unwrap();
+
+    let project = Path::new(started.project_path.as_deref().unwrap()).to_path_buf();
+    let mut segments = committed(&project);
+    segments.sort();
+    assert!(!segments.is_empty());
+    for track in segments.chunk_by(|a, b| a.0 == b.0) {
+        println!("{track:?}");
+        assert_eq!(track.len(), 2, "{track:?}");
+        let gap = track[1].1 as i64 - track[0].2 as i64;
+        // A camera's own timestamps are finer than its file's timescale.
+        let tolerance = if track[0].0 == "webcam" { 50 } else { 1 };
+        assert!(gap.abs() <= tolerance, "gap of {gap} us: {track:?}");
+    }
+    project
+}
+
+/// Loops a 440 Hz tone at -50 dBFS, all but inaudible, until dropped.
+struct QuietTone(std::process::Child);
+
+impl QuietTone {
+    fn play(dir: &Path) -> Self {
+        let samples: Vec<u8> = (0..48_000)
+            .map(|i| (f64::from(i) * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 100.0)
+            .flat_map(|s| (s as i16).to_le_bytes())
+            .collect();
+        let size = samples.len() as u32;
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(samples);
+        let path = dir.join("tone.wav");
+        std::fs::write(&path, wav).unwrap();
+        let script = format!(
+            "(New-Object Media.SoundPlayer '{}').PlayLooping(); Start-Sleep 90",
+            path.display()
+        );
+        let child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .spawn()
+            .expect("powershell");
+        std::thread::sleep(Duration::from_secs(2));
+        Self(child)
+    }
+}
+
+impl Drop for QuietTone {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "needs a display and an audio output; runs for a minute"]
+fn screen_and_system_audio_segments_meet_exactly() {
+    let dir = tempdir().unwrap();
+    let state = native_state(dir.path());
+    let mut opts = options(None, true);
+    opts.capture_screen = true;
+    opts.fps = 60;
+    let tone = QuietTone::play(dir.path());
+    let project = record_across_a_rotation(&state, opts);
+    drop(tone);
+
+    // The tone runs through the boundary: no silence of a millisecond or more.
+    let sound = |number: u32| {
+        let path = project.join(format!("media/system/{number:06}.wav"));
+        std::fs::read(path).unwrap()[44..].to_vec()
+    };
+    let (first, second) = (sound(1), sound(2));
+    let around = [&first[first.len() - 48_000..], &second[..48_000]].concat();
+    let mut silent = 0;
+    let mut longest = 0;
+    for frame in around.chunks_exact(4) {
+        silent = if frame == [0; 4] { silent + 1 } else { 0 };
+        longest = longest.max(silent);
+    }
+    println!("longest silence around the boundary: {longest} frames");
+    assert!(longest < 48, "{longest} silent frames");
+}
+
+#[test]
+#[ignore = "needs a microphone; runs for a minute"]
+fn mic_segments_meet_exactly() {
+    let mics = list_devices_impl().mics;
+    let mic = mics.into_iter().find(|mic| mic.is_default);
+    let dir = tempdir().unwrap();
+    let state = native_state(dir.path());
+    let opts = options(Some(mic.expect("a default microphone").id), false);
+    record_across_a_rotation(&state, opts);
+}
+
+#[test]
+#[ignore = "needs a camera no other app is using; runs for a minute"]
+fn camera_segments_meet_exactly() {
+    let cameras = list_devices_impl().cameras;
+    println!("cameras: {cameras:?}");
+    let dir = tempdir().unwrap();
+    let state = native_state(dir.path());
+    let mut opts = options(None, false);
+    opts.camera_id = Some(cameras.into_iter().next().expect("a camera").id);
+    record_across_a_rotation(&state, opts);
 }
 
 /// Nudge the pointer right and back through the input stack (no clicks), so

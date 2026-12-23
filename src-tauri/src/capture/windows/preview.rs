@@ -5,7 +5,7 @@ use super::record::audio::{self, AudioSource};
 use super::record::camera;
 use super::record::frames;
 use super::record::gpu;
-use super::record::screen_capture::{ScreenCapture, ScreenTarget};
+use super::record::screen_capture::{Keep, Pick, ScreenCapture, ScreenTarget};
 use super::ComApartment;
 use ::windows::Win32::Media::MediaFoundation::{
     MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
@@ -183,7 +183,7 @@ fn spawn_screen(target: ScreenTarget, stop: Arc<AtomicBool>) -> Result<JoinHandl
                     return;
                 }
             };
-            let mut capture = match ScreenCapture::open(&gpu, target, true) {
+            let mut capture = match ScreenCapture::open(&gpu, target, true, Keep::Newest) {
                 Ok(capture) => capture,
                 Err(error) => {
                     let _ = ready_tx.send(Err(error));
@@ -192,8 +192,9 @@ fn spawn_screen(target: ScreenTarget, stop: Arc<AtomicBool>) -> Result<JoinHandl
             };
             let _ = ready_tx.send(Ok(()));
             while !stop.load(Ordering::SeqCst) && !capture.is_closed() {
-                let drained =
-                    capture.drain(|texture, content| frames::offer_screen(&gpu, texture, content));
+                let drained = capture.take(Pick::Newest, |texture, content| {
+                    frames::offer_screen(&gpu, texture, content)
+                });
                 if drained.is_err() {
                     break;
                 }

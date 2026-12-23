@@ -6,6 +6,19 @@ Keyboard activity is stored as shortcuts and typing stretches with a key count, 
 
 The companion video editor lives in its own repository: [`CreaperLost/Automated-Editor`](https://github.com/CreaperLost/Automated-Editor).
 
+## Recording modes
+
+- **Tutorial**: tracks clicks, the pointer, and shortcuts so the editor can zoom in and redraw the cursor. 1080p at 30 fps.
+- **Gaming**: the lowest impact on a running game. No mouse or keyboard hooks, no live preview while recording, and AeroShoot minimizes when recording starts. 1080p at 60 fps, 30 Mbps.
+
+On Windows, **Page Up** records, then pauses and resumes, and **Page Down** ends the recording, from any app. While on, the keys don't reach other apps (Page Down only during a recording). They are on in Gaming and off in Tutorial; change this in Settings → Recording. A recording started with the key skips the countdown.
+
+While recording, AeroShoot runs at high CPU and GPU priority so a busy game doesn't make the video stutter. If the game still holds it up, it catches up afterwards from the last frames (up to about a third of a second at 1080p) instead of leaving holes.
+
+Gaming mode records frame generation (DLSS, FSR, XeSS): each frame the game shows, real or generated, is recorded in turn and evenly spaced. For that, record at the frame rate the game shows with generation on, such as 60 fps for a 30 fps game at 2x.
+
+Each mode remembers its own quality, tracking, countdown, and hotkey settings. To measure what recording costs a game on your PC (Windows), see `src-tauri/examples/game_bench.rs`.
+
 ## Layout
 
 - `front-end/` — React + Vite user interface.

@@ -13,6 +13,9 @@ import {
   EditLayout,
 } from "./types";
 
+/** Page Up ("record") starts, pauses and resumes; Page Down stops. */
+export type RecordingHotkey = "record" | "stop";
+
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
@@ -490,6 +493,8 @@ export const api = {
     captureMouse?: boolean;
     /** Log shortcuts and typing activity, never typed text; the backend defaults to true. */
     captureKeyboard?: boolean;
+    /** Minimize AeroShoot and record without a live preview. */
+    gameMode?: boolean;
     /** Countdown before recording begins; every source warms up during it. */
     startDelayMs?: number;
   }) =>
@@ -499,6 +504,15 @@ export const api = {
       startedAtUs: number;
       projectPath?: string;
     }>("start_recording", { options }),
+  /** Register the global recording keys wanted right now (Windows). */
+  setRecordingHotkeys: (record: boolean, stop: boolean): Promise<void> =>
+    isTauriEnvironment() ? invokeTauri<void>("set_recording_hotkeys", { record, stop }) : Promise.resolve(),
+  /** Hear global recording keys; returns the unsubscribe function. */
+  onRecordingHotkey: async (handler: (action: RecordingHotkey) => void): Promise<() => void> => {
+    if (!isTauriEnvironment()) return () => undefined;
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<RecordingHotkey>("recording-hotkey", (event) => handler(event.payload));
+  },
   pauseRecording: () => invokeTauri<{ state: SessionState }>("pause_recording"),
   resumeRecording: () => invokeTauri<{ state: SessionState }>("resume_recording"),
   stopRecording: () => invokeTauri<StopRecordingResult>("stop_recording"),

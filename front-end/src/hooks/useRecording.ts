@@ -48,6 +48,7 @@ export function useRecording() {
   const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(null);
 
   const settings = useSettingsStore();
+  const gaming = settings.mode === "gaming";
 
   const applyStatus = useCallback(
     (status: {
@@ -150,14 +151,15 @@ export function useRecording() {
         .finally(() => {
           pending = false;
         });
-    }, 250);
+      // A game is on screen, not this window: poll only to catch errors.
+    }, gaming ? 1000 : 250);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [sessionState, applyStatus]);
+  }, [sessionState, applyStatus, gaming]);
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async ({ countdown = true }: { countdown?: boolean } = {}) => {
     const sourceId = settings.selectedSourceId ?? settings.availableSourceFallbackId;
     const captureScreen = Boolean(settings.selectedSourceId);
     const hasMedia = captureScreen || (settings.cameraBubble.enabled && Boolean(settings.selectedCameraId)) || Boolean(settings.selectedMicId) || settings.captureSystemAudio;
@@ -171,7 +173,7 @@ export function useRecording() {
       setCaptureHealth((health) => ({ ...health, firstTerminalError: undefined }));
       setLastRecordingResult(null);
       setSessionState("preparing");
-      const startDelayMs = settings.countdownSeconds * 1000;
+      const startDelayMs = countdown ? settings.countdownSeconds * 1000 : 0;
       setCountdownEndsAt(startDelayMs > 0 ? Date.now() + startDelayMs : null);
       const projectName = settings.projectName.trim();
       const cameraQuality = selectCameraQuality(settings);
@@ -192,6 +194,7 @@ export function useRecording() {
         videoBitrateBps: settings.videoBitrateMbps * 1_000_000,
         captureMouse: settings.captureMouse,
         captureKeyboard: settings.captureKeyboard,
+        gameMode: settings.mode === "gaming",
         startDelayMs,
         ...(recordCamera
           ? {

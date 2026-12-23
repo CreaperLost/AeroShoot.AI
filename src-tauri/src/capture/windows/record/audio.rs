@@ -6,6 +6,7 @@
 //! while the system is silent, so its track is padded with silence to stay
 //! continuous; the mic pads only real gaps between packets.
 use super::clock::RecordingClock;
+use super::performance::CaptureThreadPriority;
 use super::track::{
     job, next_command, Job, Publisher, Reply, TrackCommand, TrackContext, SEGMENT_TARGET_US,
 };
@@ -31,6 +32,13 @@ const LOOPBACK_LATENCY_US: u64 = 100_000;
 /// Packet timing jitter tolerated before a gap is filled or overlap trimmed.
 const GAP_TOLERANCE_US: u64 = 20_000;
 const REOPEN_INTERVAL: Duration = Duration::from_millis(500);
+/// Every full segment is exactly this long, so the next starts where it ends.
+const SEGMENT_FRAMES: u64 = SEGMENT_TARGET_US / 1_000_000 * SAMPLE_RATE as u64;
+/// Average distance between the sound and its place in the file that is left
+/// alone. Beyond it, packets are stretched or squeezed by one frame at a time.
+const DRIFT_TOLERANCE_US: f64 = 2_000.0;
+/// Weight of one packet in that average: about a second of 10 ms packets.
+const DRIFT_SMOOTHING: f64 = 0.01;
 
 pub enum AudioSource {
     Microphone { endpoint_id: String, gain_db: f32 },
@@ -69,6 +77,7 @@ pub fn spawn(
                     return;
                 }
             };
+            let _priority = CaptureThreadPriority::raise();
             let stream = match Stream::open(&source) {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -201,6 +210,13 @@ struct AudioRecorder {
     channels: u16,
     gain: f32,
     segment: Option<OpenSegment>,
+    /// End of the segment that just filled up: where the next one starts.
+    continues_at: Option<u64>,
+    /// Loopback only: since when there has been neither sound nor a segment.
+    idle_since: Option<u64>,
+    /// How much later than its place in the file the sound was captured (us,
+    /// averaged). The device's 48 kHz is not exactly the clock's.
+    drift_us: f64,
     next_index: u32,
     publisher: Publisher,
 }
@@ -225,6 +241,9 @@ impl AudioRecorder {
             clock,
             gain,
             segment: None,
+            continues_at: None,
+            idle_since: None,
+            drift_us: 0.0,
             next_index: 0,
         })
     }
@@ -335,14 +354,10 @@ impl AudioRecorder {
             return Ok(());
         };
 
-        let track_id = self.context.track_id;
         let expected_us = self.open_segment(packet_us)?.end_us();
-        let segment = self.segment.as_mut().expect("segment opened above");
         if packet_us > expected_us + GAP_TOLERANCE_US {
-            segment
-                .wav
-                .write_silence(frames_for_us(packet_us - expected_us))
-                .map_err(|e| write_error(track_id, e))?;
+            self.append_silence(frames_for_us(packet_us - expected_us))?;
+            self.drift_us = 0.0;
             if !self.source.is_loopback() || discontinuity {
                 self.context.stats.gaps.fetch_add(1, Ordering::Relaxed);
             }
@@ -351,16 +366,64 @@ impl AudioRecorder {
             let overlap =
                 frames_for_us(expected_us - packet_us).min((samples.len() / channels) as u64);
             samples.drain(..overlap as usize * channels);
+            self.drift_us = 0.0;
+        } else {
+            let error_us = packet_us as f64 - expected_us as f64;
+            self.drift_us += (error_us - self.drift_us) * DRIFT_SMOOTHING;
+            if self.drift_us.abs() > DRIFT_TOLERANCE_US {
+                let late = self.drift_us > 0.0;
+                samples = resize_by_one(&samples, channels, late);
+                self.drift_us -= self.drift_us.signum() * 1_000_000.0 / f64::from(SAMPLE_RATE);
+            }
         }
-        let segment = self.segment.as_mut().expect("segment opened above");
-        segment
-            .wav
-            .write(&samples)
-            .map_err(|e| write_error(track_id, e))?;
-        if segment.wav.duration_us() >= SEGMENT_TARGET_US {
-            self.close_segment(None)?;
+        self.append(&samples)
+    }
+
+    /// Write samples, going on in a new segment wherever one fills up.
+    fn append(&mut self, mut samples: &[i16]) -> Result<(), String> {
+        let (track_id, channels) = (self.context.track_id, usize::from(self.channels));
+        while !samples.is_empty() {
+            let wav = &mut self.current_segment()?.wav;
+            let room = (SEGMENT_FRAMES - wav.frames()) as usize * channels;
+            let (now, later) = samples.split_at(room.min(samples.len()));
+            wav.write(now).map_err(|e| write_error(track_id, e))?;
+            samples = later;
+            self.rotate_if_full()?;
         }
         Ok(())
+    }
+
+    /// [`Self::append`] for silence.
+    fn append_silence(&mut self, mut frames: u64) -> Result<(), String> {
+        let track_id = self.context.track_id;
+        while frames > 0 {
+            let wav = &mut self.current_segment()?.wav;
+            let now = frames.min(SEGMENT_FRAMES - wav.frames());
+            wav.write_silence(now)
+                .map_err(|e| write_error(track_id, e))?;
+            frames -= now;
+            self.rotate_if_full()?;
+        }
+        Ok(())
+    }
+
+    /// The open segment, or the one that continues the segment just filled.
+    fn current_segment(&mut self) -> Result<&mut OpenSegment, String> {
+        let anchor_us = self.continues_at.unwrap_or(0);
+        debug_assert!(self.segment.is_some() || self.continues_at.is_some());
+        self.open_segment(anchor_us)
+    }
+
+    /// Publish a full segment as it is. The sound that follows is still on its
+    /// way from the device, so nothing is padded here.
+    fn rotate_if_full(&mut self) -> Result<(), String> {
+        let end_us = match &self.segment {
+            Some(segment) if segment.wav.frames() >= SEGMENT_FRAMES => segment.end_us(),
+            _ => return Ok(()),
+        };
+        let full = self.take_segment();
+        self.continues_at = Some(end_us);
+        self.publisher.close(Ok(full), None)
     }
 
     /// Loopback only: commit silence up to `now - latency` when no packets
@@ -372,47 +435,52 @@ impl AudioRecorder {
         let Some(now_us) = self.clock.started_ago_us() else {
             return Ok(());
         };
-        self.open_segment(now_us)?;
-        self.pad_open_segment(now_us.saturating_sub(LOOPBACK_LATENCY_US))?;
-        if self
-            .segment
-            .as_ref()
-            .is_some_and(|s| s.wav.duration_us() >= SEGMENT_TARGET_US)
-        {
-            self.close_segment(None)?;
+        let until_us = now_us.saturating_sub(LOOPBACK_LATENCY_US);
+        if self.segment.is_none() && self.continues_at.is_none() {
+            // Sound from this moment may still arrive and knows its own start.
+            let idle_since = *self.idle_since.get_or_insert(now_us);
+            if until_us < idle_since {
+                return Ok(());
+            }
+            self.open_segment(idle_since)?;
         }
-        Ok(())
+        self.pad_until(until_us)
     }
 
-    /// Extend the open segment with silence up to session time `until_us`.
-    fn pad_open_segment(&mut self, until_us: u64) -> Result<(), String> {
-        let track_id = self.context.track_id;
-        let Some(segment) = self.segment.as_mut() else {
-            return Ok(());
-        };
-        let end_us = segment.end_us();
-        if until_us > end_us {
-            segment
-                .wav
-                .write_silence(frames_for_us(until_us - end_us))
-                .map_err(|e| write_error(track_id, e))?;
+    /// Extend the track with silence up to session time `until_us`.
+    fn pad_until(&mut self, until_us: u64) -> Result<(), String> {
+        let end_us = self.segment.as_ref().map(OpenSegment::end_us);
+        match end_us.or(self.continues_at) {
+            Some(end_us) if until_us > end_us => {
+                self.append_silence(frames_for_us(until_us - end_us))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
+    /// The open segment. A new one starts at the end of the segment before it,
+    /// or at `anchor_us` when there is none to continue.
     fn open_segment(&mut self, anchor_us: u64) -> Result<&mut OpenSegment, String> {
         if self.segment.is_none() {
             let path = self.context.segment_path(self.next_index);
             let wav = WavSegment::create(&path, self.channels)
                 .map_err(|e| write_error(self.context.track_id, e))?;
+            let anchor_us = match self.continues_at.take() {
+                Some(end_us) => end_us,
+                None => {
+                    self.drift_us = 0.0;
+                    anchor_us
+                }
+            };
+            self.idle_since = None;
             self.segment = Some(OpenSegment { wav, anchor_us });
         }
         Ok(self.segment.as_mut().expect("segment is open"))
     }
 
-    /// Close the open segment and hand it to the publisher; `reply` hears
-    /// once it is committed. Loopback is first padded to now, which on Pause
-    /// is the moment recording paused.
+    /// End the track for a pause or stop and hand its last segment to the
+    /// publisher; `reply` hears once it is committed. Loopback is first padded
+    /// to now, which on Pause is the moment recording paused.
     fn close_segment(&mut self, reply: Option<Reply>) -> Result<(), String> {
         let closed = self.take_closed();
         self.publisher.close(closed, reply)
@@ -421,26 +489,31 @@ impl AudioRecorder {
     fn take_closed(&mut self) -> Result<Option<Job>, String> {
         if self.source.is_loopback() {
             if let Some(now_us) = self.clock.started_ago_us() {
-                self.pad_open_segment(now_us)?;
+                self.pad_until(now_us)?;
             }
         }
-        let Some(segment) = self.segment.take() else {
-            return Ok(None);
-        };
+        // What follows a pause does not continue what came before it.
+        self.continues_at = None;
+        self.idle_since = None;
+        Ok(self.take_segment())
+    }
+
+    fn take_segment(&mut self) -> Option<Job> {
+        let segment = self.segment.take()?;
         if segment.wav.frames() == 0 {
             let _ = std::fs::remove_file(segment.wav.path());
-            return Ok(None);
+            return None;
         }
         let index = self.next_index;
         self.next_index += 1;
         let context = self.context.clone();
-        Ok(Some(job(move || {
+        Some(job(move || {
             let path = segment
                 .wav
                 .finish()
                 .map_err(|e| write_error(context.track_id, e))?;
             context.publish(index, segment.anchor_us, &path)
-        })))
+        }))
     }
 }
 
@@ -450,6 +523,29 @@ fn write_error(track_id: &str, error: std::io::Error) -> String {
 
 fn frames_for_us(us: u64) -> u64 {
     us * u64::from(SAMPLE_RATE) / 1_000_000
+}
+
+/// The same sound one frame longer or shorter, interpolated so there is no
+/// click. On a 10 ms packet that is a 0.2% change of pitch.
+fn resize_by_one(samples: &[i16], channels: usize, longer: bool) -> Vec<i16> {
+    let frames = samples.len() / channels;
+    if frames < 3 {
+        return samples.to_vec();
+    }
+    let resized = if longer { frames + 1 } else { frames - 1 };
+    let step = (frames - 1) as f64 / (resized - 1) as f64;
+    let mut output = Vec::with_capacity(resized * channels);
+    for frame in 0..resized {
+        let at = frame as f64 * step;
+        let left = (at as usize).min(frames - 2);
+        let weight = at - left as f64;
+        for channel in 0..channels {
+            let a = f64::from(samples[left * channels + channel]);
+            let b = f64::from(samples[(left + 1) * channels + channel]);
+            output.push((a + (b - a) * weight).round() as i16);
+        }
+    }
+    output
 }
 
 fn peak_dbfs(peak: u16) -> f64 {
@@ -475,6 +571,124 @@ mod tests {
     fn frame_counts_follow_48k() {
         assert_eq!(frames_for_us(1_000_000), 48_000);
         assert_eq!(frames_for_us(10_000), 480);
+    }
+
+    /// A system-audio recorder whose recording began `ago_us` ago. There is no
+    /// session, so its closed segments stay behind as `.tmp` files.
+    fn loopback(dir: &std::path::Path, ago_us: u64) -> AudioRecorder {
+        let context = TrackContext {
+            track_id: "system",
+            track_type: crate::project::manifest::TrackType::SystemAudio,
+            project_path: dir.to_path_buf(),
+            stats: super::super::track::TrackStats::new(),
+            paused: Default::default(),
+        };
+        let clock = RecordingClock::started_ago(ago_us);
+        AudioRecorder::new(context, AudioSource::SystemLoopback, clock).unwrap()
+    }
+
+    /// Feed `count` 10 ms packets of a constant level, `spacing_us` apart.
+    fn feed(recorder: &mut AudioRecorder, from_us: u64, count: u64, spacing_us: f64) {
+        for packet in 0..count {
+            let at_us = from_us + (packet as f64 * spacing_us) as u64;
+            let qpc = recorder.clock.start_hns() + at_us * 10;
+            recorder
+                .handle_packet(qpc, vec![1_000; 960], false)
+                .unwrap();
+        }
+    }
+
+    fn samples(dir: &std::path::Path, number: u32) -> Vec<i16> {
+        let path = dir.join(format!("media/system/{number:06}.wav.tmp"));
+        std::fs::read(path).unwrap()[44..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn sound_runs_through_a_segment_boundary_without_silence() {
+        // The poll after the boundary comes 60 ms after the sound's own time,
+        // or 160 ms before it: some outputs stamp sound that far ahead.
+        for poll_us in [55_063_000, 54_843_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut recorder = loopback(dir.path(), 56_000_000);
+            feed(&mut recorder, 3_000, 5_500, 10_000.0);
+            // Set here because feeding takes real time.
+            recorder.clock = RecordingClock::started_ago(poll_us);
+            recorder.pad_idle_loopback().unwrap();
+            feed(&mut recorder, 55_003_000, 10, 10_000.0);
+            let second = recorder.segment.as_ref().unwrap();
+            assert_eq!(second.anchor_us, 55_003_000);
+            assert_eq!(second.wav.frames(), 4_800);
+            recorder.publisher.finish();
+
+            let first = samples(dir.path(), 1);
+            assert_eq!(first.len() as u64, SEGMENT_FRAMES * 2);
+            assert!(first.iter().all(|&s| s == 1_000));
+        }
+    }
+
+    #[test]
+    fn a_packet_across_the_boundary_is_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = loopback(dir.path(), 0);
+        recorder.open_segment(0).unwrap();
+        recorder.append_silence(SEGMENT_FRAMES - 100).unwrap();
+        feed(&mut recorder, 54_997_916, 1, 0.0);
+        let second = recorder.segment.as_ref().unwrap();
+        assert_eq!(second.anchor_us, 55_000_000);
+        assert_eq!(second.wav.frames(), 380);
+        recorder.publisher.finish();
+        let first = samples(dir.path(), 1);
+        assert_eq!(first.len() as u64, SEGMENT_FRAMES * 2);
+        assert_eq!(first[first.len() - 201..][..2], [0, 1_000]);
+    }
+
+    #[test]
+    fn long_silence_fills_whole_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = loopback(dir.path(), 120_000_000);
+        recorder.idle_since = Some(0);
+        recorder.pad_idle_loopback().unwrap();
+        let third = recorder.segment.as_ref().unwrap();
+        assert_eq!((recorder.next_index, third.anchor_us), (2, 110_000_000));
+    }
+
+    #[test]
+    fn a_pause_is_not_bridged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = loopback(dir.path(), 0);
+        feed(&mut recorder, 0, 100, 10_000.0);
+        recorder.close_segment(None).unwrap();
+        feed(&mut recorder, 5_000_000, 1, 0.0);
+        assert_eq!(recorder.segment.as_ref().unwrap().anchor_us, 5_000_000);
+    }
+
+    #[test]
+    fn a_device_clock_that_drifts_is_followed_without_holes() {
+        for spacing_us in [9_998.0, 10_002.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut recorder = loopback(dir.path(), 0);
+            // Two minutes, 200 ppm off: 24 ms without correction.
+            feed(&mut recorder, 0, 12_000, spacing_us);
+            let sound_us = 12_000.0 * spacing_us;
+            let end_us = recorder.segment.as_ref().unwrap().end_us() as f64;
+            assert!((end_us - sound_us).abs() < 3_000.0, "{end_us} {sound_us}");
+            recorder.publisher.finish();
+            assert!(samples(dir.path(), 1).iter().all(|&s| s == 1_000));
+        }
+    }
+
+    #[test]
+    fn resizing_keeps_both_ends_and_channels() {
+        let samples = [0, 100, 10, 110, 20, 120, 30, 130];
+        let longer = resize_by_one(&samples, 2, true);
+        assert_eq!(longer, [0, 100, 8, 108, 15, 115, 23, 123, 30, 130]);
+        assert_eq!(
+            resize_by_one(&samples, 2, false),
+            [0, 100, 15, 115, 30, 130]
+        );
     }
 }
 
