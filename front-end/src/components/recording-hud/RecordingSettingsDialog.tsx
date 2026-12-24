@@ -9,6 +9,7 @@ import { MouseTelemetryControl } from "./MouseTelemetryControl";
 import { ProjectDestinationBar } from "./ProjectDestinationBar";
 import { CameraVideoSettings, ScreenVideoSettings } from "./RecordingQualityControl";
 import { SettingsSection } from "../ui/controls";
+import { useSaveError } from "../../lib/settingsStorage";
 
 /** "Screen 1080p60 · Camera 720p30" — the summary on the Settings button. */
 export function useSettingsSummary(cameraOn: boolean): string {
@@ -20,8 +21,8 @@ export function useSettingsSummary(cameraOn: boolean): string {
 }
 
 /**
- * Recording settings that rarely change between takes. Changes apply
- * immediately; Done only closes. The native preview draws above web content,
+ * Recording settings that rarely change between takes. Changes apply and
+ * save immediately; Done only closes. The native preview draws above web content,
  * so the caller hides it while this is open.
  */
 export function RecordingSettingsDialog({
@@ -29,12 +30,16 @@ export function RecordingSettingsDialog({
   onClose,
   cameraOn,
   disabled,
+  hotkeyError,
 }: {
   open: boolean;
   onClose: () => void;
   cameraOn: boolean;
   disabled: boolean;
+  /** Why the recording keys are on but not working. */
+  hotkeyError?: string;
 }) {
+  const { error: saveError } = useSaveError();
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -92,14 +97,19 @@ export function RecordingSettingsDialog({
             <ProjectDestinationBar disabled={disabled} />
           </SettingsSection>
           <SettingsSection title="Recording" icon={<Timer className="h-4 w-4" />}>
-            <HotkeyControl disabled={disabled} />
+            <HotkeyControl disabled={disabled} error={hotkeyError} />
             <CountdownControl disabled={disabled} />
             <MouseTelemetryControl disabled={disabled} />
             <KeyboardTelemetryControl disabled={disabled} />
           </SettingsSection>
         </div>
 
-        <div className="flex justify-end border-t border-studio-800 px-5 py-3">
+        <div className="flex items-center justify-between gap-4 border-t border-studio-800 px-5 py-3">
+          {saveError ? (
+            <p role="alert" className="text-xs text-rose-300">{saveError}</p>
+          ) : (
+            <p className="text-xs text-studio-400">Changes save automatically</p>
+          )}
           <button
             type="button"
             onClick={onClose}

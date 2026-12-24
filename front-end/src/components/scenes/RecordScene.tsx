@@ -10,6 +10,7 @@ import { CaptureHealthBar } from "../recording-hud/CaptureHealthBar";
 import { RecordingController } from "../../hooks/useRecording";
 import { useRecordingHotkeys } from "../../hooks/useRecordingHotkeys";
 import { hostPlatform } from "../../lib/platform";
+import { useSaveError } from "../../lib/settingsStorage";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { CaptureSource, CameraDevice, AudioDevice, PermissionBundle } from "../../lib/types";
 import { api } from "../../lib/ipc";
@@ -41,6 +42,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
   previewHidden = false,
 }) => {
   const settings = useSettingsStore();
+  const { error: saveError } = useSaveError();
   const {
     error,
     sessionState,
@@ -216,6 +218,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
               paused={isPaused}
             />
           )}
+          {saveError && !settingsOpen && <p role="alert" className="text-xs text-rose-300">{saveError}</p>}
           {error && <p role="alert" className="text-xs text-rose-300">{error}</p>}
           {hotkeysOn && (
             <p className={`text-xs ${hotkeyError ? "text-amber-300" : "text-studio-400"}`}>
@@ -242,6 +245,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
         onClose={closeSettings}
         cameraOn={settings.cameraBubble.enabled}
         disabled={isRecording || isPaused || isTransitioning}
+        hotkeyError={hotkeyError}
       />
     </div>
   );

@@ -17,7 +17,7 @@ While recording, AeroShoot runs at high CPU and GPU priority so a busy game does
 
 Gaming mode records frame generation (DLSS, FSR, XeSS): each frame the game shows, real or generated, is recorded in turn and evenly spaced. For that, record at the frame rate the game shows with generation on, such as 60 fps for a 30 fps game at 2x.
 
-Each mode remembers its own quality, tracking, countdown, and hotkey settings. To measure what recording costs a game on your PC (Windows), see `src-tauri/examples/game_bench.rs`.
+Each mode remembers its own quality, tracking, countdown, and hotkey settings. Changes save as you make them, including which screen, microphone, and camera to record; there is no Save step. To measure what recording costs a game on your PC (Windows), see `src-tauri/examples/game_bench.rs`.
 
 ## Layout
 

@@ -267,10 +267,15 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
     </button>
   );
 
-  const turnScreen = (on: boolean) =>
-    settings.setSelectedSourceId(on ? settings.availableSourceFallbackId ?? displays[0]?.id ?? null : null);
+  // Switching a source back on returns to the device picked before.
+  const { sourceChoices } = settings;
+  const turnScreen = (on: boolean) => {
+    const picked = displays.find((d) => d.id === sourceChoices.screen.id)?.id;
+    settings.setSelectedSourceId(on ? picked ?? settings.availableSourceFallbackId ?? displays[0]?.id ?? null : null);
+  };
   const turnMic = (on: boolean) => {
-    settings.setSelectedMicId(on ? (mics.find((m) => m.isDefault) ?? mics[0])?.id ?? null : null);
+    const picked = mics.find((m) => m.id === sourceChoices.mic.id) ?? mics.find((m) => m.isDefault) ?? mics[0];
+    settings.setSelectedMicId(on ? picked?.id ?? null : null);
     if (on) void onRequestMicrophonePermission?.();
   };
   const turnCamera = (on: boolean) => {
