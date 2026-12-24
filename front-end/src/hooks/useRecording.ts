@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { layoutFromSettings, SessionState, StopRecordingResult } from "../lib/types";
 import { api } from "../lib/ipc";
-import { selectCameraQuality, useSettingsStore } from "../stores/settingsStore";
+import { forgetUsedProjectName, selectCameraQuality, useSettingsStore } from "../stores/settingsStore";
 import { cameraResolutionSize } from "../lib/recordingQuality";
 
 export type RecordingController = ReturnType<typeof useRecording>;
@@ -211,6 +211,7 @@ export function useRecording() {
       setElapsedMs(0);
       if (res.projectPath) {
         settings.setCreatedProjectPath(res.projectPath);
+        if (projectName) forgetUsedProjectName();
       }
     } catch (err) {
       console.error("Failed to start recording:", err);

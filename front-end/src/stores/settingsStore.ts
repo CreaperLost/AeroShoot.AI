@@ -30,6 +30,14 @@ import {
   saveModeSettings,
   saveRecordingMode,
 } from "../lib/recordingMode";
+import { readSetting, writeSetting } from "../lib/settingsStorage";
+import {
+  loadSourceChoices,
+  MIC_GAIN_LIMIT_DB,
+  resolveSource,
+  saveSourceChoices,
+  SourceChoices,
+} from "../lib/sourceChoices";
 
 interface SettingsStore {
   /** Tutorial or gaming; each keeps its own quality, tracking and countdown. */
@@ -40,6 +48,8 @@ interface SettingsStore {
   availableSourceFallbackId: string | null;
   selectedCameraId: string | null;
   selectedMicId: string | null;
+  /** What the user picked, even while a device is off or unplugged. Saved. */
+  sourceChoices: SourceChoices;
   captureSystemAudio: boolean;
   fps: number;
   resolution: Resolution;
@@ -109,20 +119,12 @@ const CAPTURE_KEYBOARD_KEY = "aeroshoot.captureKeyboard";
 
 /** A remembered on/off choice. */
 function loadEnabled(key: string, fallback = true): boolean {
-  try {
-    const stored = localStorage.getItem(key);
-    return stored === null ? fallback : stored !== "false";
-  } catch {
-    return fallback;
-  }
+  const stored = readSetting(key);
+  return stored === null ? fallback : stored !== "false";
 }
 
 function saveEnabled(key: string, enabled: boolean) {
-  try {
-    localStorage.setItem(key, String(enabled));
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(key, String(enabled));
 }
 
 function saveCamera(state: SettingsStore) {
@@ -138,22 +140,45 @@ const COUNTDOWN_KEY = "aeroshoot.countdownSeconds";
 const DEFAULT_COUNTDOWN_SECONDS = 3;
 
 export function loadCountdownSeconds(): number {
-  try {
-    const stored = localStorage.getItem(COUNTDOWN_KEY);
-    const seconds = stored === null ? Number.NaN : Number(stored);
-    return (COUNTDOWN_SECONDS as readonly number[]).includes(seconds) ? seconds : DEFAULT_COUNTDOWN_SECONDS;
-  } catch {
-    return DEFAULT_COUNTDOWN_SECONDS;
-  }
+  const stored = readSetting(COUNTDOWN_KEY);
+  const seconds = stored === null ? Number.NaN : Number(stored);
+  return (COUNTDOWN_SECONDS as readonly number[]).includes(seconds) ? seconds : DEFAULT_COUNTDOWN_SECONDS;
 }
 
 function saveCountdownSeconds(seconds: number) {
-  try {
-    localStorage.setItem(COUNTDOWN_KEY, String(seconds));
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(COUNTDOWN_KEY, String(seconds));
 }
+
+const PROJECT_NAME_KEY = "aeroshoot.projectName";
+export const PROJECT_NAME_MAX_LENGTH = 80;
+const PROJECT_NAME_SAVE_DELAY_MS = 400;
+let projectNameTimer: ReturnType<typeof setTimeout> | undefined;
+
+function loadProjectName(): string {
+  const stored = readSetting(PROJECT_NAME_KEY) ?? "";
+  return stored.length <= PROJECT_NAME_MAX_LENGTH ? stored : "";
+}
+
+/** Save a project name still waiting for a pause in typing. */
+export function flushProjectName() {
+  if (projectNameTimer === undefined) return;
+  clearTimeout(projectNameTimer);
+  projectNameTimer = undefined;
+  const { projectName } = useSettingsStore.getState();
+  if (projectName.length <= PROJECT_NAME_MAX_LENGTH) writeSetting(PROJECT_NAME_KEY, projectName);
+}
+
+/**
+ * Stop remembering a name once a recording has used it: a second recording
+ * with the same name is refused, so it must not come back after a restart.
+ */
+export function forgetUsedProjectName() {
+  clearTimeout(projectNameTimer);
+  projectNameTimer = undefined;
+  writeSetting(PROJECT_NAME_KEY, "");
+}
+
+const initialSources = loadSourceChoices();
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   mode: loadRecordingMode(),
@@ -162,7 +187,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   availableSourceFallbackId: null,
   selectedCameraId: null,
   selectedMicId: null,
-  captureSystemAudio: true,
+  sourceChoices: initialSources,
+  captureSystemAudio: initialSources.systemAudio,
   fps: initialQuality.fps,
   resolution: initialQuality.resolution,
   videoBitrateMbps: initialQuality.videoBitrateMbps,
@@ -171,21 +197,25 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   cameraFps: initialCameraQuality.fps,
   cameraBitrateMbps: initialCameraQuality.bitrateMbps,
   selectionsReady: false,
-  projectName: "",
+  projectName: loadProjectName(),
   projectDir: null,
   createdProjectPath: null,
   layoutOwnedByProject: false,
-  micGainDb: 0,
+  micGainDb: initialSources.micGainDb,
   captureMouse: loadEnabled(CAPTURE_MOUSE_KEY),
   captureKeyboard: loadEnabled(CAPTURE_KEYBOARD_KEY),
   countdownSeconds: loadCountdownSeconds(),
 
-  setProjectName: (projectName) => set({ projectName }),
+  setProjectName: (projectName) => {
+    set({ projectName });
+    clearTimeout(projectNameTimer);
+    projectNameTimer = setTimeout(flushProjectName, PROJECT_NAME_SAVE_DELAY_MS);
+  },
   setProjectDir: (projectDir) => set({ projectDir }),
   setCreatedProjectPath: (createdProjectPath) => set({ createdProjectPath }),
 
   cameraBubble: {
-    enabled: true,
+    enabled: initialSources.camera.on,
     shape: "rect",
     size: "md",
     position: "bottom-right",
@@ -208,10 +238,24 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     aspectRatio: "16:9",
   },
 
-  setSelectedSourceId: (id) => set({ selectedSourceId: id }),
-  setSelectedCameraId: (id) => set({ selectedCameraId: id }),
-  setSelectedMicId: (id) => set({ selectedMicId: id }),
-  setCaptureSystemAudio: (enabled) => set({ captureSystemAudio: enabled }),
+  setSelectedSourceId: (id) => {
+    set({ selectedSourceId: id });
+    const { screen } = get().sourceChoices;
+    choose({ screen: { on: id !== null, id: id ?? screen.id } });
+  },
+  setSelectedCameraId: (id) => {
+    set({ selectedCameraId: id });
+    choose({ camera: { ...get().sourceChoices.camera, id } });
+  },
+  setSelectedMicId: (id) => {
+    set({ selectedMicId: id });
+    const { mic } = get().sourceChoices;
+    choose({ mic: { on: id !== null, id: id ?? mic.id } });
+  },
+  setCaptureSystemAudio: (enabled) => {
+    set({ captureSystemAudio: enabled });
+    choose({ systemAudio: enabled });
+  },
   setMode: (mode) => {
     const state = get();
     if (mode === state.mode) return;
@@ -272,8 +316,10 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     saveCamera(get());
   },
   setMicGainDb: (micGainDb) => {
-    const clamped = Math.max(-24, Math.min(24, micGainDb));
+    if (!Number.isFinite(micGainDb)) return;
+    const clamped = Math.max(-MIC_GAIN_LIMIT_DB, Math.min(MIC_GAIN_LIMIT_DB, micGainDb));
     set({ micGainDb: clamped });
+    choose({ micGainDb: clamped });
   },
   setCaptureMouse: (captureMouse) => {
     set({ captureMouse });
@@ -287,8 +333,12 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     set({ countdownSeconds });
     saveCountdownSeconds(countdownSeconds);
   },
-  updateCameraBubble: (settings) =>
-    set((state) => ({ cameraBubble: { ...state.cameraBubble, ...settings } })),
+  updateCameraBubble: (settings) => {
+    set((state) => ({ cameraBubble: { ...state.cameraBubble, ...settings } }));
+    if (settings.enabled !== undefined) {
+      choose({ camera: { ...get().sourceChoices.camera, on: settings.enabled } });
+    }
+  },
   updateCanvas: (settings) =>
     set((state) => ({ canvas: { ...state.canvas, ...settings } })),
   hydrateLayout: (layout) =>
@@ -310,44 +360,47 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       ? mics.filter((mic) => typeof mic?.id === "string" && mic.id.length > 0)
       : [];
 
-    const sourceIds = new Set(safeSources.map((s) => s.id));
-    const cameraIds = new Set(safeCameras.map((c) => c.id));
-    const micIds = new Set(safeMics.map((m) => m.id));
-
-    const nextSourceId =
-      state.selectedSourceId && sourceIds.has(state.selectedSourceId)
-        ? state.selectedSourceId
-        : state.selectionsReady && state.selectedSourceId === null
-          ? null
-          : safeSources.find((s) => s.sourceType === "display")?.id ?? safeSources[0]?.id ?? null;
-
-    const nextCameraId =
-      state.selectedCameraId && cameraIds.has(state.selectedCameraId)
-        ? state.selectedCameraId
-        : safeCameras.find((c) => c.isDefault)?.id ?? safeCameras[0]?.id ?? null;
-
-    const nextMicId =
-      state.selectedMicId && micIds.has(state.selectedMicId)
-        ? state.selectedMicId
-        : state.selectionsReady && state.selectedMicId === null
-          ? null
-          : safeMics.find((m) => m.isDefault)?.id ?? safeMics[0]?.id ?? null;
+    // Falling back to another device is not the user's choice, so it is not saved.
+    const { screen, camera, mic } = state.sourceChoices;
+    const sourceFallbackId = safeSources.find((s) => s.sourceType === "display")?.id ?? safeSources[0]?.id ?? null;
+    const nextSourceId = resolveSource(screen, state.selectedSourceId, safeSources, sourceFallbackId);
+    const nextCameraId = resolveSource(
+      { ...camera, on: true },
+      state.selectedCameraId,
+      safeCameras,
+      safeCameras.find((c) => c.isDefault)?.id ?? safeCameras[0]?.id ?? null,
+    );
+    const nextMicId = resolveSource(
+      mic,
+      state.selectedMicId,
+      safeMics,
+      safeMics.find((m) => m.isDefault)?.id ?? safeMics[0]?.id ?? null,
+    );
 
     set({
       selectedSourceId: nextSourceId,
-      availableSourceFallbackId: safeSources.find((s) => s.sourceType === "display")?.id ?? safeSources[0]?.id ?? null,
+      availableSourceFallbackId: sourceFallbackId,
       selectedCameraId: nextCameraId,
       cameraFormats: Object.fromEntries(safeCameras.map((camera) => [camera.id, camera.formats])),
       selectedMicId: nextMicId,
       cameraBubble: {
         ...state.cameraBubble,
-        enabled: safeCameras.length === 0 ? false : state.cameraBubble.enabled,
+        enabled: safeCameras.length > 0 && camera.on,
       },
       selectionsReady:
         Array.isArray(sources) && Array.isArray(cameras) && Array.isArray(mics),
     });
   },
 }));
+
+/** Remember and save a change to what is recorded. */
+function choose(change: Partial<SourceChoices>) {
+  const sourceChoices = { ...useSettingsStore.getState().sourceChoices, ...change };
+  useSettingsStore.setState({ sourceChoices });
+  saveSourceChoices(sourceChoices);
+}
+
+if (typeof window !== "undefined") window.addEventListener("pagehide", flushProjectName);
 
 /** The selected camera's native modes; undefined when unknown. */
 export function selectedCameraFormats(state: SettingsStore): CameraFormat[] | undefined {

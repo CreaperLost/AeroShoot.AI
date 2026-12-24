@@ -6,6 +6,7 @@ import {
   parseRecordingQuality,
   RecordingQuality,
 } from "./recordingQuality";
+import { readSetting, writeSetting } from "./settingsStorage";
 
 /** What is being recorded. Each mode starts from a preset and keeps its own settings. */
 export const RECORDING_MODES = ["tutorial", "gaming"] as const;
@@ -51,26 +52,18 @@ const MODE_KEY = "aeroshoot.recordingMode";
 const settingsKey = (mode: RecordingMode) => `aeroshoot.modeSettings.${mode}`;
 
 export function loadRecordingMode(): RecordingMode {
-  try {
-    return localStorage.getItem(MODE_KEY) === "gaming" ? "gaming" : "tutorial";
-  } catch {
-    return "tutorial";
-  }
+  return readSetting(MODE_KEY) === "gaming" ? "gaming" : "tutorial";
 }
 
 export function saveRecordingMode(mode: RecordingMode) {
-  try {
-    localStorage.setItem(MODE_KEY, mode);
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(MODE_KEY, mode);
 }
 
 /** The settings last used in `mode`, or its preset the first time. */
 export function loadModeSettings(mode: RecordingMode): ModeSettings {
   const preset = MODE_PRESETS[mode];
   try {
-    const raw = JSON.parse(localStorage.getItem(settingsKey(mode)) ?? "null") as Partial<ModeSettings> | null;
+    const raw = JSON.parse(readSetting(settingsKey(mode)) ?? "null") as Partial<ModeSettings> | null;
     return {
       screen: parseRecordingQuality(raw?.screen, preset.screen),
       camera: parseCameraQuality(raw?.camera, preset.camera),
@@ -87,9 +80,5 @@ export function loadModeSettings(mode: RecordingMode): ModeSettings {
 }
 
 export function saveModeSettings(mode: RecordingMode, settings: ModeSettings) {
-  try {
-    localStorage.setItem(settingsKey(mode), JSON.stringify(settings));
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(settingsKey(mode), JSON.stringify(settings));
 }

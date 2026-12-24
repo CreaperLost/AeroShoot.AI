@@ -1,3 +1,4 @@
+import { readSetting, writeSetting } from "./settingsStorage";
 import type { CameraFormat } from "./types";
 
 export const RESOLUTIONS = ["720p", "1080p", "1440p", "4K"] as const;
@@ -46,18 +47,14 @@ export function parseRecordingQuality(
 
 export function loadRecordingQuality(): RecordingQuality {
   try {
-    return parseRecordingQuality(JSON.parse(localStorage.getItem(QUALITY_KEY) ?? "null"));
+    return parseRecordingQuality(JSON.parse(readSetting(QUALITY_KEY) ?? "null"));
   } catch {
     return { ...DEFAULT_QUALITY };
   }
 }
 
 export function saveRecordingQuality({ fps, resolution, videoBitrateMbps }: RecordingQuality) {
-  try {
-    localStorage.setItem(QUALITY_KEY, JSON.stringify({ fps, resolution, videoBitrateMbps }));
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(QUALITY_KEY, JSON.stringify({ fps, resolution, videoBitrateMbps }));
 }
 
 /** Approximate file size of a video track at `mbps`, in MB per minute. */
@@ -164,16 +161,12 @@ export function parseCameraQuality(
 
 export function loadCameraQuality(): CameraQuality {
   try {
-    return parseCameraQuality(JSON.parse(localStorage.getItem(CAMERA_QUALITY_KEY) ?? "null"));
+    return parseCameraQuality(JSON.parse(readSetting(CAMERA_QUALITY_KEY) ?? "null"));
   } catch {
     return { ...DEFAULT_CAMERA_QUALITY };
   }
 }
 
 export function saveCameraQuality({ resolution, fps, bitrateMbps }: CameraQuality) {
-  try {
-    localStorage.setItem(CAMERA_QUALITY_KEY, JSON.stringify({ resolution, fps, bitrateMbps }));
-  } catch {
-    // Storage can be unavailable; the choice still applies for this session.
-  }
+  writeSetting(CAMERA_QUALITY_KEY, JSON.stringify({ resolution, fps, bitrateMbps }));
 }

@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { FolderOpen } from "lucide-react";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { flushProjectName, PROJECT_NAME_MAX_LENGTH, useSettingsStore } from "../../stores/settingsStore";
 import { api } from "../../lib/ipc";
 import { formatDatedUntitled } from "../../lib/projectUtils";
 import { hostText } from "../../lib/platform";
+import { readSetting, writeSetting } from "../../lib/settingsStorage";
 import { SettingRow } from "../ui/controls";
 
 const SAVE_DIR_KEY = "aeroshoot.projectSaveDir";
@@ -21,7 +22,7 @@ export function useDefaultProjectDir() {
   const setProjectDir = useSettingsStore((state) => state.setProjectDir);
   useEffect(() => {
     let cancelled = false;
-    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(SAVE_DIR_KEY) : null;
+    const stored = readSetting(SAVE_DIR_KEY);
     void api
       .getDefaultProjectsDir()
       .then((fallback) => {
@@ -49,6 +50,9 @@ export const ProjectDestinationBar: React.FC<ProjectDestinationBarProps> = ({ di
   const { projectName, projectDir, createdProjectPath, setProjectName, setProjectDir } = useSettingsStore();
   const [pickerError, setPickerError] = useState<string>();
 
+  // Closing the dialog removes the focused field without a blur event.
+  useEffect(() => flushProjectName, []);
+
   const handleShowInFinder = async () => {
     if (!createdProjectPath) return;
     setPickerError(undefined);
@@ -65,7 +69,7 @@ export const ProjectDestinationBar: React.FC<ProjectDestinationBarProps> = ({ di
       const picked = await api.pickSaveDirectory();
       if (!picked) return;
       setProjectDir(picked);
-      localStorage.setItem(SAVE_DIR_KEY, picked);
+      writeSetting(SAVE_DIR_KEY, picked);
     } catch (err) {
       setPickerError(String(err));
     }
@@ -81,9 +85,10 @@ export const ProjectDestinationBar: React.FC<ProjectDestinationBarProps> = ({ di
           aria-label="Project name"
           value={projectName}
           disabled={disabled}
-          maxLength={80}
+          maxLength={PROJECT_NAME_MAX_LENGTH}
           placeholder={formatDatedUntitled()}
           onChange={(event) => setProjectName(event.target.value)}
+          onBlur={flushProjectName}
           className="w-52 select-text rounded-lg border border-studio-700 bg-studio-950 px-2.5 py-1.5 text-[13px] text-white placeholder:text-studio-500 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
         />
       </SettingRow>
