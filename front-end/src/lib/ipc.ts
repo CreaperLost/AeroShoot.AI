@@ -513,6 +513,12 @@ export const api = {
     const { listen } = await import("@tauri-apps/api/event");
     return listen<RecordingHotkey>("recording-hotkey", (event) => handler(event.payload));
   },
+  /** Hear that the editor started, paused or ended a recording here; returns the unsubscribe function. */
+  onRecordingChanged: async (handler: () => void): Promise<() => void> => {
+    if (!isTauriEnvironment()) return () => undefined;
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen("recording-changed", () => handler());
+  },
   pauseRecording: () => invokeTauri<{ state: SessionState }>("pause_recording"),
   resumeRecording: () => invokeTauri<{ state: SessionState }>("resume_recording"),
   stopRecording: () => invokeTauri<StopRecordingResult>("stop_recording"),

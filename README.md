@@ -19,6 +19,10 @@ Gaming mode records frame generation (DLSS, FSR, XeSS): each frame the game show
 
 Each mode remembers its own quality, tracking, countdown, and hotkey settings. Changes save as you make them, including which screen, microphone, and camera to record; there is no Save step. To measure what recording costs a game on your PC (Windows), see `src-tauri/examples/game_bench.rs`.
 
+## Driven by the editor (Windows)
+
+From 0.2.0 on, the editor's Record page chooses what to record and starts, pauses and ends it, while recording stays in AeroShoot's own process. The contract is [`docs/editor-control.md`](docs/editor-control.md).
+
 ## Layout
 
 - `front-end/` — React + Vite user interface.

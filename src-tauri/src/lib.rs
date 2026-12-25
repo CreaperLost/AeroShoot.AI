@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod commands;
+pub mod control;
 pub mod fixtures;
 #[cfg(target_os = "windows")]
 pub mod hotkeys;
@@ -152,6 +153,94 @@ async fn start_recording(
     Ok(result)
 }
 
+/// The editor's side of the recorder.
+#[cfg(all(feature = "tauri-app", target_os = "windows"))]
+type Remote = std::sync::Arc<control::Controller<Shell>>;
+
+/// Registers the global keys. A press goes to the editor's recording when it has the keys,
+/// else to the window.
+#[cfg(all(feature = "tauri-app", target_os = "windows"))]
+fn set_hotkeys(app: &tauri::AppHandle, record: bool, stop: bool) -> Result<(), String> {
+    use tauri::Emitter;
+    let app = app.clone();
+    hotkeys::set(record, stop, move |action| {
+        match app.try_state::<Remote>().filter(|r| r.owns_keys()) {
+            // Starting and stopping take a while, and this thread waits for the next press.
+            Some(remote) => {
+                let remote = remote.inner().clone();
+                let key = match action {
+                    hotkeys::HotkeyAction::Record => control::Key::Record,
+                    hotkeys::HotkeyAction::Stop => control::Key::Stop,
+                };
+                std::thread::spawn(move || remote.press(key));
+            }
+            None => {
+                let _ = app.emit("recording-hotkey", action.name());
+            }
+        }
+    })
+}
+
+/// This app as the editor's controller sees it.
+#[cfg(all(feature = "tauri-app", target_os = "windows"))]
+struct Shell(tauri::AppHandle);
+
+#[cfg(all(feature = "tauri-app", target_os = "windows"))]
+impl control::Host for Shell {
+    fn state(&self) -> &AppState {
+        self.0.state::<AppState>().inner()
+    }
+
+    fn has_window(&self) -> bool {
+        self.0
+            .get_webview_window(hud::STUDIO_WINDOW_LABEL)
+            .is_some()
+    }
+
+    fn show(&self) -> Result<(), String> {
+        if let Some(window) = self.0.get_webview_window(hud::STUDIO_WINDOW_LABEL) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            return window.set_focus().map_err(|e| e.to_string());
+        }
+        let config = self.0.config().app.windows.first();
+        let config = config.ok_or("AeroShoot has no window to open")?;
+        tauri::WebviewWindowBuilder::from_config(&self.0, config)
+            .and_then(|window| window.build())
+            .map(|_| ())
+            .map_err(|e| format!("AeroShoot's window did not open: {e}"))
+    }
+
+    fn set_keys(&self, record: bool, stop: bool) -> Result<(), String> {
+        set_hotkeys(&self.0, record, stop)
+    }
+
+    fn changed(&self) {
+        use tauri::Emitter;
+        let _ = self.0.emit("recording-changed", ());
+    }
+
+    fn quit(&self) {
+        self.0.exit(0);
+    }
+}
+
+/// Listens for the editor. Started by it (`from_editor`), a recorder that finds another one
+/// listening has nothing to do and ends.
+#[cfg(all(feature = "tauri-app", target_os = "windows"))]
+fn listen_for_editor(app: &tauri::AppHandle, from_editor: bool) {
+    let remote: Remote = control::Controller::new(Shell(app.clone()));
+    app.manage(remote.clone());
+    let listening =
+        control::pipe::endpoint().and_then(|name| control::pipe::serve(name, remote.clone()));
+    match listening {
+        Ok(()) if from_editor => remote.expect_editor(),
+        Ok(()) => {}
+        Err(_) if from_editor => app.exit(0),
+        Err(error) => eprintln!("[AeroShoot] The editor can't drive this window: {error}"),
+    }
+}
+
 /// Register the global recording keys the window wants right now. A press is
 /// sent back as a `recording-hotkey` event: the window knows the settings.
 #[cfg(feature = "tauri-app")]
@@ -159,10 +248,13 @@ async fn start_recording(
 fn set_recording_hotkeys(app: tauri::AppHandle, record: bool, stop: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use tauri::Emitter;
-        hotkeys::set(record, stop, move |action| {
-            let _ = app.emit("recording-hotkey", action.name());
-        })
+        // While the editor's recording has the keys, the window leaves them alone.
+        if let Some(remote) = app.try_state::<Remote>() {
+            if remote.owns_keys() {
+                return Ok(());
+            }
+        }
+        set_hotkeys(&app, record, stop)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -377,8 +469,31 @@ fn show_in_finder(path: String) -> Result<(), String> {
 
 #[cfg(feature = "tauri-app")]
 pub fn run() {
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(target_os = "windows")]
+    let from_editor = std::env::args().any(|arg| arg == control::FLAG);
+    #[cfg(target_os = "windows")]
+    if from_editor {
+        // The editor drives it: no window, and nothing that opens the camera to preview it.
+        for window in &mut context.config_mut().app.windows {
+            window.create = false;
+        }
+    } else if let Ok(name) = control::pipe::endpoint() {
+        // One is running for the editor already: its window is the one to open.
+        let shown = control::pipe::ask(&name, r#"{"cmd":"show"}"#);
+        if shown.is_some_and(|answer| answer.get("ok").is_some()) {
+            return;
+        }
+    }
     tauri::Builder::default()
         .manage(commands::AppState::default())
+        .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            listen_for_editor(app.handle(), from_editor);
+            let _ = app;
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == hud::STUDIO_WINDOW_LABEL {
@@ -444,7 +559,7 @@ pub fn run() {
             set_window_title,
             show_in_finder
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building aero shoot tauri application")
         .run(|app, event| {
             // Clicking the Dock icon with no visible window brings the recorder back.

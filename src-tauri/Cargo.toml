@@ -1,6 +1,6 @@
 [package]
 name = "aeroshoot"
-version = "0.1.0"
+version = "0.2.0"
 description = "Next-generation AI-assisted screen recording studio"
 authors = ["AeroShoot.AI Team"]
 license = "MIT OR Apache-2.0"
@@ -21,7 +21,7 @@ thiserror = "1.0"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 parking_lot = "0.12"
-tokio = { version = "1.38", features = ["sync", "rt", "macros", "time"] }
+tokio = { version = "1.38", features = ["sync", "rt", "macros", "time", "net", "io-util"] }
 libc = "0.2"
 tempfile = "3.10"
 dirs = "6.0"
@@ -46,6 +46,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

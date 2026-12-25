@@ -124,6 +124,23 @@ export function useRecording() {
     };
   }, [applyStatus]);
 
+  // The editor can start, pause and end recordings here too.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    void api
+      .onRecordingChanged(() => void api.getSessionStatus().then(applyStatus).catch(() => undefined))
+      .then((stop) => {
+        if (cancelled) stop();
+        else unsubscribe = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [applyStatus]);
+
   useEffect(() => {
     if (
       sessionState !== "recording" &&
