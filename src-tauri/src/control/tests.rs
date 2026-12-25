@@ -139,7 +139,8 @@ fn a_recording_outlives_the_editor_and_can_be_ended_without_it() {
     assert!(!c.active());
     assert_eq!(*c.host.keys.lock(), (false, false));
     c.quit_if_idle();
-    assert_eq!(c.host.quits.load(Ordering::SeqCst), 1);
+    // More than once when the quit after the grace period falls in here too.
+    assert!(c.host.quits.load(Ordering::SeqCst) >= 1);
 
     // Without them: its own window opens, with the button to end it.
     let c = Controller::new(Fake::new());
