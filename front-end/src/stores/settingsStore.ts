@@ -30,6 +30,7 @@ import {
   saveModeSettings,
   saveRecordingMode,
 } from "../lib/recordingMode";
+import { hostPlatform } from "../lib/platform";
 import { readSetting, writeSetting } from "../lib/settingsStorage";
 import {
   loadSourceChoices,
@@ -44,6 +45,8 @@ interface SettingsStore {
   mode: RecordingMode;
   /** Page Up / Page Down control recording from any app (Windows). */
   hotkeys: boolean;
+  /** In gaming mode, the NVIDIA app records the game instead of AeroShoot. */
+  nvidiaGameplay: boolean;
   selectedSourceId: string | null;
   availableSourceFallbackId: string | null;
   selectedCameraId: string | null;
@@ -90,6 +93,7 @@ interface SettingsStore {
   setCaptureSystemAudio: (enabled: boolean) => void;
   setMode: (mode: RecordingMode) => void;
   setHotkeys: (enabled: boolean) => void;
+  setNvidiaGameplay: (enabled: boolean) => void;
   setFps: (fps: number) => void;
   setResolution: (res: Resolution) => void;
   setVideoBitrateMbps: (mbps: number) => void;
@@ -115,6 +119,7 @@ const initialCameraQuality = loadCameraQuality();
 
 const CAPTURE_MOUSE_KEY = "aeroshoot.captureMouse";
 const HOTKEYS_KEY = "aeroshoot.hotkeys";
+const NVIDIA_GAMEPLAY_KEY = "aeroshoot.nvidiaGameplay";
 const CAPTURE_KEYBOARD_KEY = "aeroshoot.captureKeyboard";
 
 /** A remembered on/off choice. */
@@ -183,6 +188,7 @@ const initialSources = loadSourceChoices();
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   mode: loadRecordingMode(),
   hotkeys: loadEnabled(HOTKEYS_KEY, MODE_PRESETS[loadRecordingMode()].hotkeys),
+  nvidiaGameplay: loadEnabled(NVIDIA_GAMEPLAY_KEY, false),
   selectedSourceId: null,
   availableSourceFallbackId: null,
   selectedCameraId: null,
@@ -290,6 +296,10 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   setHotkeys: (hotkeys) => {
     set({ hotkeys });
     saveEnabled(HOTKEYS_KEY, hotkeys);
+  },
+  setNvidiaGameplay: (nvidiaGameplay) => {
+    set({ nvidiaGameplay });
+    saveEnabled(NVIDIA_GAMEPLAY_KEY, nvidiaGameplay);
   },
   setFps: (fps) => {
     set({ fps });
@@ -401,6 +411,11 @@ function choose(change: Partial<SourceChoices>) {
 }
 
 if (typeof window !== "undefined") window.addEventListener("pagehide", flushProjectName);
+
+/** The NVIDIA app records the game: gaming mode on Windows, when turned on. */
+export function selectNvidiaGameplay(state: SettingsStore): boolean {
+  return state.mode === "gaming" && state.nvidiaGameplay && hostPlatform === "windows";
+}
 
 /** The selected camera's native modes; undefined when unknown. */
 export function selectedCameraFormats(state: SettingsStore): CameraFormat[] | undefined {

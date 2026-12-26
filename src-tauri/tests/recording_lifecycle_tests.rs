@@ -30,6 +30,7 @@ fn start_opts(camera: bool) -> StartRecordingOptions {
         capture_mouse: true,
         capture_keyboard: true,
         game_mode: false,
+        nvidia_gameplay: false,
         start_delay_ms: 0,
         camera: Default::default(),
     }

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect } from "react";
 import { Monitor, Camera, Mic, Volume2, ChevronDown, Check } from "lucide-react";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { selectNvidiaGameplay, useSettingsStore } from "../../stores/settingsStore";
 import { CaptureSource, CameraDevice, AudioDevice, PermissionBundle } from "../../lib/types";
 import { MicGainSlider } from "./MicGainSlider";
 import { api } from "../../lib/ipc";
@@ -168,6 +168,9 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
   onRequestScreenPermission,
 }) => {
   const settings = useSettingsStore();
+  // NVIDIA records the game; its sound is needed to line the two up.
+  const nvidiaGameplay = selectNvidiaGameplay(settings);
+  const captureSystemAudio = settings.captureSystemAudio || nvidiaGameplay;
 
   const [openDropdown, setOpenDropdown] = useState<Menu | null>(null);
   const [micPeakDb, setMicPeakDb] = useState<number | null>(null);
@@ -224,7 +227,7 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
   }, [openDropdown, onDropdownOpenChange]);
 
   useEffect(() => {
-    if ((!settings.captureSystemAudio && !settings.selectedMicId) || disabled) {
+    if ((!captureSystemAudio && !settings.selectedMicId) || disabled) {
       setSystemPeakDb(null);
       setMicPeakDb(null);
       return;
@@ -241,13 +244,13 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
     poll();
     const timer = window.setInterval(poll, 150);
     return () => { active = false; window.clearInterval(timer); };
-  }, [settings.captureSystemAudio, settings.selectedMicId, disabled]);
+  }, [captureSystemAudio, settings.selectedMicId, disabled]);
 
   const displays = sources.filter((s) => s.sourceType === "display");
   const selectedSource = displays.find((s) => s.id === settings.selectedSourceId);
   const selectedMic = mics.find((m) => m.id === settings.selectedMicId);
   const selectedCamera = cameras.find((c) => c.id === settings.selectedCameraId) ?? cameras[0];
-  const screenOn = settings.selectedSourceId !== null;
+  const screenOn = settings.selectedSourceId !== null && !nvidiaGameplay;
   const micOn = settings.selectedMicId !== null;
   const cameraOn = settings.cameraBubble.enabled;
   const screenPermissionProblem = needsScreenPermission && permissions.screenRecording !== "authorized";
@@ -290,7 +293,9 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
         icon={<Monitor className="h-4 w-4" />}
         title="Screen"
         detail={
-          screenOn && selectedSource
+          nvidiaGameplay
+            ? "The game, recorded by NVIDIA"
+            : screenOn && selectedSource
             ? `${selectedSource.name} · ${selectedSource.width}×${selectedSource.height}`
             : displays.length === 0
               ? "No display found"
@@ -300,7 +305,7 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
         onToggle={turnScreen}
         switchLabel="Record screen"
         switchDisabled={displays.length === 0}
-        disabled={disabled}
+        disabled={disabled || nvidiaGameplay}
         menu="source"
         open={openDropdown === "source"}
         onOpen={() => toggleMenu("source")}
@@ -439,19 +444,19 @@ export const DeviceControlDeck: React.FC<DeviceControlDeckProps> = ({
         icon={<Volume2 className="h-4 w-4" />}
         title="Computer audio"
         detail={
-          settings.captureSystemAudio ? (
+          captureSystemAudio ? (
             <>
-              Apps, music, and calls
+              {nvidiaGameplay ? "Always on: lines up the gameplay" : "Apps, music, and calls"}
               <LevelMeter peakDb={systemPeakDb} label="computer audio" />
             </>
           ) : (
             "Off"
           )
         }
-        on={settings.captureSystemAudio}
+        on={captureSystemAudio}
         onToggle={settings.setCaptureSystemAudio}
         switchLabel="Record computer audio"
-        disabled={disabled}
+        disabled={disabled || nvidiaGameplay}
       />
     </div>
   );

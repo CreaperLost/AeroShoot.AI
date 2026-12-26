@@ -35,6 +35,7 @@ fn options(mic_id: Option<String>, capture_system_audio: bool) -> StartRecording
         capture_mouse: false,
         capture_keyboard: false,
         game_mode: false,
+        nvidia_gameplay: false,
         start_delay_ms: 0,
         camera: Default::default(),
     }

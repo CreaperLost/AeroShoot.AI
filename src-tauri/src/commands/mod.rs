@@ -65,6 +65,8 @@ pub struct AppState {
     /// from the native capture pipeline, gaps_total counter, and
     /// anything else `get_session_status` should expose to the UI.
     pub diagnostics: Arc<SessionDiagnostics>,
+    /// Gameplay recorded by the NVIDIA app beside the recording.
+    pub gameplay: crate::gameplay::Gameplay,
 }
 
 impl AppState {
@@ -79,6 +81,7 @@ impl AppState {
             permission_override: RwLock::new(None),
             native_capture_enabled: backend::NATIVE_RECORDING,
             diagnostics: Arc::new(SessionDiagnostics::new()),
+            gameplay: Default::default(),
         }
     }
 
@@ -97,6 +100,7 @@ impl AppState {
             })),
             native_capture_enabled: false,
             diagnostics: Arc::new(SessionDiagnostics::new()),
+            gameplay: Default::default(),
         }
     }
 }
@@ -207,6 +211,10 @@ pub struct StartRecordingOptions {
     /// previewed while recording. Off by default.
     #[serde(default)]
     pub game_mode: bool,
+    /// Let the NVIDIA app record the game in place of the screen, and add its
+    /// video to the project afterwards. Off by default.
+    #[serde(default)]
+    pub nvidia_gameplay: bool,
     /// Countdown in milliseconds before recording begins (at most 10 s).
     /// Every source starts at once and warms up during it.
     #[serde(default)]
@@ -599,6 +607,11 @@ pub fn start_recording_impl(
         );
     }
     let mut options = options;
+    if options.nvidia_gameplay {
+        options.capture_screen = false;
+        // The gameplay is lined up by the game sound that both record.
+        options.capture_system_audio = true;
+    }
     if !permissions.camera.is_authorized() {
         options.camera_id = None;
     }
@@ -642,6 +655,18 @@ pub fn start_recording_impl(
         );
     }
 
+    let (width, height) = match options.resolution.as_str() {
+        "4k" | "4K" => (3840, 2160),
+        "1440p" => (2560, 1440),
+        "720p" => (1280, 720),
+        _ => (1920, 1080),
+    };
+    let gameplay = if options.nvidia_gameplay {
+        Some(state.gameplay.prepare((width, height))?)
+    } else {
+        None
+    };
+
     // 3. Reset from Completed, Error, or Idle into Preparing
     state
         .state_machine
@@ -679,12 +704,6 @@ pub fn start_recording_impl(
         })?;
 
     // Parse recording options
-    let (width, height) = match options.resolution.as_str() {
-        "4k" | "4K" => (3840, 2160),
-        "1440p" => (2560, 1440),
-        "720p" => (1280, 720),
-        _ => (1920, 1080),
-    };
     let fps = if options.fps > 0 { options.fps } else { 30 };
     let video_bitrate_bps = options
         .video_bitrate_bps
@@ -986,6 +1005,7 @@ pub fn start_recording_impl(
         NativeCaptureOutcome::Unused
     };
 
+    let gameplay_clock = epoch.clone();
     *state.active_session.write() = Some(ActiveSession {
         session_id: session_id.clone(),
         project_name: display_name,
@@ -1002,6 +1022,34 @@ pub fn start_recording_impl(
         native_pause_unacked: false,
     });
 
+    if let Some(gameplay) = gameplay {
+        let diagnostics = state.diagnostics.clone();
+        let clock = gameplay_clock.clone();
+        state.gameplay.begin(
+            gameplay,
+            move || clock.current_elapsed_us(),
+            move |message| {
+                diagnostics.apply(&SessionEvent::RuntimeError {
+                    track_id: "screen".into(),
+                    error_code: GAMEPLAY_NOT_STARTED,
+                    message,
+                    t_us: gameplay_clock.current_elapsed_us(),
+                    recoverable: true,
+                });
+                // The window is minimized behind the game: be heard instead.
+                #[cfg(target_os = "windows")]
+                {
+                    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+                    use windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
+                    for _ in 0..3 {
+                        let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                    }
+                }
+            },
+        );
+    }
+
     Ok(StartRecordingResult {
         session_id,
         state: SessionState::Recording,
@@ -1010,6 +1058,7 @@ pub fn start_recording_impl(
     })
 }
 
+const GAMEPLAY_NOT_STARTED: i32 = -620;
 const LIFECYCLE_PREPARE: i32 = -601;
 const LIFECYCLE_FINALIZE: i32 = -610;
 const LIFECYCLE_JOURNAL: i32 = -611;
@@ -1320,6 +1369,8 @@ pub fn stop_recording_impl(state: &AppState) -> Result<StopRecordingResult, Stri
             }
         }
     }
+    // After AeroShoot's own tracks, so the gameplay covers them to the end.
+    let gameplay = state.gameplay.finish();
     absorb_native_segment_writers(&mut session, backend::take_native_segment_writers());
     backend::clear_callback_targets();
 
@@ -1613,6 +1664,13 @@ pub fn stop_recording_impl(state: &AppState) -> Result<StopRecordingResult, Stri
 
     *state.last_stop_result.write() = Some(result.clone());
 
+    if let Some(gameplay) = gameplay {
+        let project = session.project_bundle.root_path().to_path_buf();
+        // Lets go of the project, which the import opens again.
+        drop(session);
+        state.gameplay.import_finished(gameplay, project);
+    }
+
     Ok(result)
 }
 
@@ -1836,6 +1894,7 @@ mod tests {
         .unwrap();
         assert!(!off.capture_keyboard);
         assert!(!off.game_mode, "game mode is opt-in");
+        assert!(!off.nvidia_gameplay, "NVIDIA is opt-in");
     }
 
     #[test]
@@ -1856,6 +1915,7 @@ mod tests {
             capture_mouse: true,
             capture_keyboard: true,
             game_mode: false,
+            nvidia_gameplay: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -1871,6 +1931,7 @@ mod tests {
             capture_mouse: true,
             capture_keyboard: true,
             game_mode: false,
+            nvidia_gameplay: false,
             start_delay_ms: 0,
             camera: Default::default(),
             ..opt.clone()
@@ -1913,6 +1974,7 @@ mod tests {
             capture_mouse: true,
             capture_keyboard: true,
             game_mode: false,
+            nvidia_gameplay: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };
@@ -2043,6 +2105,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2076,6 +2139,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2100,6 +2164,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2128,6 +2193,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2154,6 +2220,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2194,6 +2261,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },
@@ -2249,6 +2317,7 @@ mod tests {
                 capture_mouse: true,
                 capture_keyboard: true,
                 game_mode: false,
+                nvidia_gameplay: false,
                 start_delay_ms: 0,
                 camera: Default::default(),
             },

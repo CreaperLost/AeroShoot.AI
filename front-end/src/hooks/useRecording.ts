@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { layoutFromSettings, SessionState, StopRecordingResult } from "../lib/types";
 import { api } from "../lib/ipc";
-import { forgetUsedProjectName, selectCameraQuality, useSettingsStore } from "../stores/settingsStore";
+import { forgetUsedProjectName, selectCameraQuality, selectNvidiaGameplay, useSettingsStore } from "../stores/settingsStore";
 import { cameraResolutionSize } from "../lib/recordingQuality";
 
 export type RecordingController = ReturnType<typeof useRecording>;
@@ -161,8 +161,9 @@ export function useRecording() {
 
   const startRecording = useCallback(async ({ countdown = true }: { countdown?: boolean } = {}) => {
     const sourceId = settings.selectedSourceId ?? settings.availableSourceFallbackId;
-    const captureScreen = Boolean(settings.selectedSourceId);
-    const hasMedia = captureScreen || (settings.cameraBubble.enabled && Boolean(settings.selectedCameraId)) || Boolean(settings.selectedMicId) || settings.captureSystemAudio;
+    const nvidiaGameplay = selectNvidiaGameplay(settings);
+    const captureScreen = Boolean(settings.selectedSourceId) && !nvidiaGameplay;
+    const hasMedia = captureScreen || (settings.cameraBubble.enabled && Boolean(settings.selectedCameraId)) || Boolean(settings.selectedMicId) || settings.captureSystemAudio || nvidiaGameplay;
     if (!settings.selectionsReady || !sourceId || !hasMedia) {
       console.warn("Cannot start recording before source selection is ready or with every source off");
       return;
@@ -184,7 +185,7 @@ export function useRecording() {
         captureScreen,
         cameraId: settings.cameraBubble.enabled ? settings.selectedCameraId : undefined,
         micId: settings.selectedMicId,
-        captureSystemAudio: settings.captureSystemAudio,
+        captureSystemAudio: settings.captureSystemAudio || nvidiaGameplay,
         fps: settings.fps,
         resolution: settings.resolution,
         layout: layoutFromSettings(settings.canvas, settings.cameraBubble),
@@ -195,6 +196,7 @@ export function useRecording() {
         captureMouse: settings.captureMouse,
         captureKeyboard: settings.captureKeyboard,
         gameMode: settings.mode === "gaming",
+        nvidiaGameplay,
         startDelayMs,
         ...(recordCamera
           ? {

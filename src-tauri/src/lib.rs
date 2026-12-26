@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod commands;
 pub mod fixtures;
+pub mod gameplay;
 #[cfg(target_os = "windows")]
 pub mod hotkeys;
 pub mod hud;
@@ -201,6 +202,56 @@ async fn stop_recording(app: tauri::AppHandle) -> Result<commands::StopRecording
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Whether this computer can record gameplay with NVIDIA, and how.
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn nvidia_recorder_check() -> Result<gameplay::RecorderCheck, String> {
+    off_main_thread(gameplay::check).await?
+}
+
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn gameplay_import_status(state: State<'_, AppState>) -> gameplay::ImportStatus {
+    state.gameplay.status()
+}
+
+/// Let the user choose the gameplay video for a recording that lacks it.
+/// `false` when nothing was chosen.
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn gameplay_import_choose(
+    app: tauri::AppHandle,
+    project_path: String,
+) -> Result<bool, String> {
+    let folder = off_main_thread(gameplay::check)
+        .await?
+        .ok()
+        .map(|c| c.folder);
+    let handle = app.clone();
+    let picked = off_main_thread(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle
+            .run_on_main_thread(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Choose the gameplay video")
+                    .add_filter("Video", &["mp4", "mkv", "mov"]);
+                if let Some(folder) = folder.filter(|f| std::path::Path::new(f).is_dir()) {
+                    dialog = dialog.set_directory(folder);
+                }
+                let _ = tx.send(dialog.pick_file());
+            })
+            .map_err(|error| error.to_string())?;
+        rx.recv().map_err(|error| error.to_string())
+    })
+    .await??;
+    let Some(video) = picked else {
+        return Ok(false);
+    };
+    let state = app.state::<AppState>();
+    state.gameplay.import_video(project_path.into(), video)?;
+    Ok(true)
 }
 
 #[cfg(feature = "tauri-app")]
@@ -412,6 +463,11 @@ pub fn run() {
                                 );
                             }
                         }
+                        // Quitting now would leave the project without its
+                        // gameplay. An import that hangs ends by itself.
+                        while state.gameplay.is_importing() {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
                         app.exit(0);
                     });
                 }
@@ -430,6 +486,9 @@ pub fn run() {
             resume_recording,
             stop_recording,
             get_session_status,
+            nvidia_recorder_check,
+            gameplay_import_status,
+            gameplay_import_choose,
             get_permission_status,
             request_capture_permissions,
             mouse_telemetry_permission,

@@ -224,6 +224,7 @@ mod tests {
             capture_mouse: false,
             capture_keyboard: false,
             game_mode: false,
+            nvidia_gameplay: false,
             start_delay_ms: 0,
             camera: Default::default(),
         };

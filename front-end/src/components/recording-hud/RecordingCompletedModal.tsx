@@ -15,7 +15,8 @@ import {
 } from "lucide-react";
 import { StopRecordingResult } from "../../lib/types";
 import { api } from "../../lib/ipc";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { selectNvidiaGameplay, useSettingsStore } from "../../stores/settingsStore";
+import { GameplayImportCard } from "./GameplayImportCard";
 import { hostText } from "../../lib/platform";
 
 interface RecordingCompletedModalProps {
@@ -28,6 +29,7 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
   onDismiss,
 }) => {
   const { selectedSourceId, selectedCameraId, selectedMicId, captureSystemAudio, captureMouse, captureKeyboard } = useSettingsStore();
+  const nvidiaGameplay = useSettingsStore(selectNvidiaGameplay);
 
   const handleShowInFinder = () => {
     if (result.projectPath) {
@@ -87,13 +89,14 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
           </span>
           <div className="grid grid-cols-1 gap-1.5 text-xs">
             {/* Screen */}
-            <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
+            {nvidiaGameplay && <GameplayImportCard projectPath={result.projectPath} />}
+            {!nvidiaGameplay && <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
               <div className="flex items-center gap-2 text-studio-200">
                 <Video className="w-4 h-4 text-indigo-400" />
                 <span className="font-medium">Screen Recording</span>
               </div>
               <span className="font-mono text-studio-400 text-[11px]">media/screen/000001.mp4</span>
-            </div>
+            </div>}
 
             {/* Webcam */}
             {selectedCameraId && (
@@ -118,7 +121,7 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
             )}
 
             {/* System Audio */}
-            {captureSystemAudio && (
+            {(captureSystemAudio || nvidiaGameplay) && (
               <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
                 <div className="flex items-center gap-2 text-studio-200">
                   <Volume2 className="w-4 h-4 text-emerald-400" />
@@ -129,7 +132,7 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
             )}
 
             {/* Mouse Telemetry (only written for screen recordings with tracking on) */}
-            {captureMouse && selectedSourceId && (
+            {captureMouse && selectedSourceId && !nvidiaGameplay && (
               <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
                 <div className="flex items-center gap-2 text-studio-200">
                   <MousePointer className="w-4 h-4 text-teal-400" />
@@ -140,7 +143,7 @@ export const RecordingCompletedModal: React.FC<RecordingCompletedModalProps> = (
             )}
 
             {/* Keyboard activity: shortcuts and typing stretches, never typed text */}
-            {captureKeyboard && selectedSourceId && (
+            {captureKeyboard && selectedSourceId && !nvidiaGameplay && (
               <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-studio-950/50 border border-studio-800/80">
                 <div className="flex items-center gap-2 text-studio-200">
                   <Keyboard className="w-4 h-4 text-teal-400" />
