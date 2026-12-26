@@ -27,6 +27,24 @@ export const isTauriEnvironment = (): boolean => {
   return typeof window !== "undefined" && (Boolean(window.__TAURI_INTERNALS__) || Boolean(window.__TAURI__));
 };
 
+export interface NvidiaRecorderCheck {
+  shortcut: string;
+  folder: string;
+  /** The frame rate the gameplay gets, set by NVIDIA's. */
+  fps: number;
+  warning?: string | null;
+}
+
+export interface GameplayImportStatus {
+  state: "idle" | "waiting" | "aligning" | "converting" | "done" | "failed";
+  /** 0 to 1, while converting. */
+  progress: number;
+  projectPath?: string | null;
+  videoPath?: string | null;
+  error?: string | null;
+  warnings: string[];
+}
+
 // Generic invoker that uses Tauri invoke when available or falls back to synthetic data
 async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauriEnvironment()) {
@@ -495,6 +513,8 @@ export const api = {
     captureKeyboard?: boolean;
     /** Minimize AeroShoot and record without a live preview. */
     gameMode?: boolean;
+    /** Let the NVIDIA app record the game instead of the screen (Windows). */
+    nvidiaGameplay?: boolean;
     /** Countdown before recording begins; every source warms up during it. */
     startDelayMs?: number;
   }) =>
@@ -542,6 +562,12 @@ export const api = {
       systemAudioSegments: number;
       micSegments: number;
     }>("get_session_status"),
+  /** How the NVIDIA app would record gameplay; rejects with why it cannot. */
+  nvidiaRecorderCheck: () => invokeTauri<NvidiaRecorderCheck>("nvidia_recorder_check"),
+  gameplayImportStatus: () => invokeTauri<GameplayImportStatus>("gameplay_import_status"),
+  /** Ask for the gameplay video and add it; false when none was chosen. */
+  gameplayImportChoose: (projectPath: string) =>
+    invokeTauri<boolean>("gameplay_import_choose", { projectPath }),
   capturePreviewConfigure: (enabled: boolean, sourceId?: string, cameraId?: string, captureScreen = true, captureSystemAudio = false, micId?: string, micGainDb = 0) =>
     invokeTauri<void>("capture_preview_configure", { enabled, sourceId: sourceId ?? null, cameraId: cameraId ?? null, micId: micId ?? null, micGainDb, captureScreen, captureSystemAudio }),
   capturePreviewSetMicGain: (micGainDb: number) =>

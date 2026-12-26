@@ -1,17 +1,26 @@
 //! Global recording keys on Windows: Page Up starts, pauses and resumes; Page
-//! Down stops. `RegisterHotKey` costs nothing between presses and works over
-//! full-screen games, unlike a keyboard hook, which sees every key. While
-//! registered, the key does not reach other apps, so Page Down is registered
-//! only during a recording.
+//! Down stops. `RegisterHotKey` works over full-screen games, unlike a keyboard
+//! hook, which slows every key down. While registered, the key does not reach
+//! other apps, so Page Down is registered only during a recording.
+//!
+//! Windows delivers a hotkey only while no other modifier is held, and a game
+//! can turn hotkeys off. Players hold Shift or Ctrl all the time, so while the
+//! keys are registered their state is also looked at a few times a second.
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VIRTUAL_KEY, VK_NEXT, VK_PRIOR,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VIRTUAL_KEY, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY,
+    GetForegroundWindow, GetMessageW, GetWindowRect, KillTimer, PeekMessageW, PostThreadMessageW,
+    SetTimer, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_TIMER,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +43,68 @@ const KEYS: [(HotkeyAction, VIRTUAL_KEY, &str); 2] = [
     (HotkeyAction::Record, VK_PRIOR, "Page Up"),
     (HotkeyAction::Stop, VK_NEXT, "Page Down"),
 ];
+
+const LOOK_EVERY_MS: u32 = 30;
+/// Both ways notice the same press within this time.
+const SAME_PRESS: Duration = Duration::from_millis(400);
+
+/// Makes one press of the two ways it can be noticed.
+#[derive(Default)]
+struct Presses {
+    down: [bool; 2],
+    last: [Option<Instant>; 2],
+}
+
+impl Presses {
+    /// Whether a noticed press is a new one.
+    fn is_new(&mut self, id: usize, now: Instant) -> bool {
+        let new = self.last[id].is_none_or(|last| now.duration_since(last) >= SAME_PRESS);
+        if new {
+            self.last[id] = Some(now);
+        }
+        new
+    }
+
+    /// The key as just seen; whether it went down since the last look.
+    fn went_down(&mut self, id: usize, down: bool) -> bool {
+        let before = std::mem::replace(&mut self.down[id], down);
+        down && !before
+    }
+}
+
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
+    state < 0
+}
+
+fn modifier_held() -> bool {
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(is_down)
+}
+
+/// The window in front covers its whole display, as a game does. Elsewhere
+/// Ctrl+Page Up and the like belong to the app, such as a browser's tabs.
+fn full_screen_in_front() -> bool {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let known = unsafe { GetWindowRect(window, &mut rect) }.is_ok()
+        && unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool();
+    let display = info.rcMonitor;
+    known
+        && rect.left <= display.left
+        && rect.top <= display.top
+        && rect.right >= display.right
+        && rect.bottom >= display.bottom
+}
 
 type Request = ([bool; 2], Sender<Result<(), String>>);
 
@@ -81,16 +152,39 @@ fn start(on_press: impl Fn(HotkeyAction) + Send + 'static) -> Result<Worker, Str
             let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
             let _ = ready_tx.send(unsafe { GetCurrentThreadId() });
             let mut registered = [false; 2];
+            let mut presses = Presses::default();
+            let mut timer = 0;
             while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
                 match message.message {
                     WM_HOTKEY => {
-                        if let Some((action, _, _)) = KEYS.get(message.wParam.0) {
-                            on_press(*action);
+                        let id = message.wParam.0;
+                        if let Some((action, _, _)) = KEYS.get(id) {
+                            if presses.is_new(id, Instant::now()) {
+                                on_press(*action);
+                            }
+                        }
+                    }
+                    WM_TIMER => {
+                        for (id, (action, key, _)) in KEYS.iter().enumerate() {
+                            if presses.went_down(id, is_down(*key))
+                                && registered[id]
+                                && (!modifier_held() || full_screen_in_front())
+                                && presses.is_new(id, Instant::now())
+                            {
+                                on_press(*action);
+                            }
                         }
                     }
                     WM_APP => {
                         while let Ok((wanted, reply)) = receiver.try_recv() {
                             let _ = reply.send(apply(&mut registered, wanted));
+                        }
+                        let look = registered.contains(&true);
+                        if look && timer == 0 {
+                            timer = unsafe { SetTimer(None, 0, LOOK_EVERY_MS, None) };
+                        } else if !look && timer != 0 {
+                            let _ = unsafe { KillTimer(None, timer) };
+                            timer = 0;
                         }
                     }
                     _ => {}
@@ -132,7 +226,6 @@ fn apply(registered: &mut [bool; 2], wanted: [bool; 2]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     };
@@ -150,6 +243,19 @@ mod tests {
         };
         let events = [event(KEYBD_EVENT_FLAGS(0)), event(KEYEVENTF_KEYUP)];
         unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    }
+
+    #[test]
+    fn one_press_noticed_twice_counts_once() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut presses = Presses::default();
+        assert!(presses.went_down(0, true) && presses.is_new(0, start));
+        assert!(!presses.is_new(0, after(30)), "the hotkey for that press");
+        assert!(!presses.went_down(0, true), "still held");
+        assert!(presses.is_new(1, after(40)), "the other key is separate");
+        assert!(!presses.went_down(0, false));
+        assert!(presses.went_down(0, true) && presses.is_new(0, after(900)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from "react";
 import { ChevronRight, Settings } from "lucide-react";
 import { DeviceControlDeck } from "../recording-hud/DeviceControlDeck";
+import { NvidiaGameplayControl } from "../recording-hud/NvidiaGameplayControl";
 import { RecordingModeControl } from "../recording-hud/RecordingModeControl";
 import { useDefaultProjectDir } from "../recording-hud/ProjectDestinationBar";
 import { RecordingSettingsDialog, useSettingsSummary } from "../recording-hud/RecordingSettingsDialog";
@@ -11,7 +12,7 @@ import { RecordingController } from "../../hooks/useRecording";
 import { useRecordingHotkeys } from "../../hooks/useRecordingHotkeys";
 import { hostPlatform } from "../../lib/platform";
 import { useSaveError } from "../../lib/settingsStorage";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { selectNvidiaGameplay, useSettingsStore } from "../../stores/settingsStore";
 import { CaptureSource, CameraDevice, AudioDevice, PermissionBundle } from "../../lib/types";
 import { api } from "../../lib/ipc";
 
@@ -60,7 +61,11 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
-  const selectedSource = sources.find((s) => s.id === settings.selectedSourceId);
+  // NVIDIA records the game in place of the chosen screen, and its sound lines the two up.
+  const nvidiaGameplay = selectNvidiaGameplay(settings);
+  const chosenSource = sources.find((s) => s.id === settings.selectedSourceId);
+  const selectedSource = nvidiaGameplay ? undefined : chosenSource;
+  const captureSystemAudio = settings.captureSystemAudio || nvidiaGameplay;
   const selectedCamera = cameras.find((c) => c.id === settings.selectedCameraId) ?? cameras[0];
 
   const isRecording = sessionState === "recording";
@@ -72,11 +77,11 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
   const isScreenBlocked =
     permissions.screenRecording === "denied" || permissions.screenRecording === "restricted";
   const screenReady = permissions.screenRecording === "authorized";
-  const needsScreenPermission = Boolean(selectedSource) || settings.captureSystemAudio;
+  const needsScreenPermission = Boolean(selectedSource) || captureSystemAudio;
   const cameraSelected = settings.cameraBubble.enabled && Boolean(settings.selectedCameraId);
   const cameraUsable = cameraSelected && permissions.camera !== "denied" && permissions.camera !== "restricted";
   const micUsable = Boolean(settings.selectedMicId) && permissions.microphone !== "denied" && permissions.microphone !== "restricted";
-  const hasMedia = Boolean(selectedSource) || cameraUsable || micUsable || settings.captureSystemAudio;
+  const hasMedia = Boolean(selectedSource) || cameraUsable || micUsable || captureSystemAudio;
   const canStart = !isTransitioning && hasMedia && (!needsScreenPermission || screenReady);
 
   const disabledReason = (() => {
@@ -121,7 +126,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
     ((Boolean(selectedSource) && screenReady) ||
       (cameraSelected && permissions.camera === "authorized") ||
       (Boolean(settings.selectedMicId) && permissions.microphone === "authorized") ||
-      (settings.captureSystemAudio && screenReady)) &&
+      (captureSystemAudio && screenReady)) &&
     sessionState !== "stopping";
 
   return (
@@ -134,13 +139,15 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
             ? "Preview is off while recording a game, to keep your frame rate up"
             : selectedSource
             ? `${selectedSource.name} · ${selectedSource.width}×${selectedSource.height}`
+            : nvidiaGameplay
+            ? "NVIDIA records the game — AeroShoot records camera and audio"
             : "No screen — recording camera and audio only"}
         </p>
         <div className="flex min-h-0 flex-1">
           <CapturePreview
             sourceId={selectedSource?.id ?? settings.availableSourceFallbackId ?? undefined}
             captureScreen={Boolean(selectedSource)}
-            captureSystemAudio={settings.captureSystemAudio && screenReady}
+            captureSystemAudio={captureSystemAudio && screenReady}
             cameraId={settings.cameraBubble.enabled && permissions.camera === "authorized" ? selectedCamera?.id : undefined}
             micId={permissions.microphone === "authorized" ? settings.selectedMicId ?? undefined : undefined}
             micGainDb={settings.micGainDb}
@@ -159,6 +166,9 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
             </p>
           )}
           <RecordingModeControl disabled={isRecording || isPaused || isTransitioning} />
+          {settings.mode === "gaming" && hostPlatform === "windows" && (
+            <NvidiaGameplayControl disabled={isRecording || isPaused || isTransitioning} />
+          )}
           <h2 className="text-sm font-medium text-white">What to record</h2>
           <DeviceControlDeck
             sources={sources}
@@ -213,7 +223,7 @@ export const RecordScene: React.FC<RecordSceneProps> = ({
               health={captureHealth}
               screenEnabled={Boolean(selectedSource)}
               cameraEnabled={settings.cameraBubble.enabled && permissions.camera === "authorized"}
-              systemAudioEnabled={settings.captureSystemAudio}
+              systemAudioEnabled={captureSystemAudio}
               micEnabled={Boolean(settings.selectedMicId) && permissions.microphone === "authorized"}
               paused={isPaused}
             />

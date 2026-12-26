@@ -1,7 +1,7 @@
 import { useShallow } from "zustand/react/shallow";
 import { useEffect, useRef } from "react";
 import { Camera, Folder, Monitor, Timer, X } from "lucide-react";
-import { selectCameraQuality, useSettingsStore } from "../../stores/settingsStore";
+import { selectCameraQuality, selectNvidiaGameplay, useSettingsStore } from "../../stores/settingsStore";
 import { CountdownControl } from "./CountdownControl";
 import { HotkeyControl } from "./HotkeyControl";
 import { KeyboardTelemetryControl } from "./KeyboardTelemetryControl";
@@ -15,7 +15,9 @@ import { useSaveError } from "../../lib/settingsStorage";
 export function useSettingsSummary(cameraOn: boolean): string {
   const { resolution, fps } = useSettingsStore();
   const camera = useSettingsStore(useShallow(selectCameraQuality));
-  const parts = [`Screen ${resolution}${fps}`];
+  // NVIDIA has its own frame rate, shown with its switch.
+  const nvidia = useSettingsStore(selectNvidiaGameplay);
+  const parts = [nvidia ? `Game ${resolution}` : `Screen ${resolution}${fps}`];
   if (cameraOn) parts.push(`Camera ${camera.resolution}${camera.fps}`);
   return parts.join(" · ");
 }
